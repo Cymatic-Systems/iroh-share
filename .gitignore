@@ -1,0 +1,8 @@
+/target
+*.tmp
+
+# Personal Claude Code settings
+.claude/settings.local.json
+
+# Local test artifacts (real build outputs used with `iroh-share analyze`)
+/fixtures/

@@ -1,0 +1,26 @@
+[package]
+name = "share-cli"
+description = "iroh-share command-line interface"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "iroh-share"
+path = "src/main.rs"
+
+[dependencies]
+share-core.workspace = true
+share-node.workspace = true
+tokio.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+directories.workspace = true
+
+[lints]
+workspace = true
