@@ -23,7 +23,12 @@ Peers fetch only the chunks they don't already have, verified as they stream.
 cargo build
 cargo run -p share-cli -- info
 cargo run -p share-cli -- --help
+
+# How much of NEW must a peer holding OLD fetch? (fixed vs CDC chunking)
+cargo run -p share-cli -- analyze OLD NEW [--cdc 16k --cdc 4k --fixed 16k] [--json]
 ```
+
+Measurements so far are in [docs/results.md](docs/results.md).
 
 The data directory defaults to the platform data dir (e.g. `~/.local/share/iroh-share` on Linux).
 Override it with `--data-dir` or `IROH_SHARE_DATA_DIR`. Log verbosity: `-v`/`-vv`/`-vvv`, `-q`,
