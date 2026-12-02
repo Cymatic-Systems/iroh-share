@@ -11,9 +11,17 @@ use crate::cli::{Cli, Command};
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     logging::init(cli.verbose, cli.quiet);
+    // Resolved up front but only required by commands that touch the store.
+    let data_dir = cli.data_dir();
 
     match cli.command {
-        Command::Info => commands::info::run(&cli),
+        Command::Info => {
+            commands::info::run(&data_dir?);
+            Ok(())
+        }
         Command::Analyze(args) => commands::analyze::run(args).await,
+        Command::Add(args) => commands::add::run(&data_dir?, args).await,
+        Command::Export(args) => commands::export::run(&data_dir?, args).await,
+        Command::List => commands::list::run(&data_dir?).await,
     }
 }

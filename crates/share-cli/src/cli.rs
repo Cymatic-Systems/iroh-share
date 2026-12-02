@@ -30,6 +30,48 @@ pub enum Command {
     Info,
     /// Measure how much of NEW a peer holding OLD must fetch, per chunking strategy.
     Analyze(AnalyzeArgs),
+    /// Chunk a file into the local store as a new version.
+    Add(AddArgs),
+    /// Reassemble a stored version into a file.
+    Export(ExportArgs),
+    /// List stored versions.
+    List,
+}
+
+#[derive(Debug, Args)]
+pub struct AddArgs {
+    pub file: PathBuf,
+
+    /// Tag to store the version under. Defaults to the file name; an existing tag is moved.
+    #[arg(long)]
+    pub tag: Option<String>,
+
+    /// CDC average chunk size (e.g. 16k).
+    #[arg(long = "cdc", value_name = "AVG", value_parser = parse_size, default_value = "16k")]
+    pub cdc: u32,
+}
+
+impl AddArgs {
+    pub fn strategy(&self) -> Result<Strategy> {
+        let s = Strategy::Cdc(ChunkerConfig::with_avg(self.cdc));
+        s.validate()
+            .with_context(|| format!("unsupported strategy: {s}"))?;
+        Ok(s)
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct ExportArgs {
+    /// Tag name or root hash.
+    pub version: String,
+
+    /// Output file, or a directory to write the version's original file name into.
+    /// Defaults to the current directory.
+    pub out: Option<PathBuf>,
+
+    /// Overwrite the output file if it exists.
+    #[arg(long)]
+    pub force: bool,
 }
 
 #[derive(Debug, Args)]
