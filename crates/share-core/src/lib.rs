@@ -8,3 +8,23 @@
 pub mod analyze;
 pub mod chunk;
 pub mod manifest;
+
+#[cfg(test)]
+pub(crate) mod testutil {
+    /// Deterministic pseudo-random bytes (SplitMix64), so tests are reproducible and don't
+    /// depend on `rand`'s API or algorithm choices.
+    pub fn random_bytes(seed: u64, len: usize) -> Vec<u8> {
+        let mut state = seed;
+        let mut out = Vec::with_capacity(len + 8);
+        while out.len() < len {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            out.extend_from_slice(&z.to_le_bytes());
+        }
+        out.truncate(len);
+        out
+    }
+}
