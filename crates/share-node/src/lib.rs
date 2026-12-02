@@ -1,14 +1,57 @@
-//! Networking and storage layer for iroh-share.
-//!
-//! - [`store`]: opening the persistent `iroh-blobs` store (`FsStore`); tests use `MemStore`.
-//! - [`node`]: the iroh `Endpoint` + protocol `Router` serving blobs.
-//! - [`publish`]: importing a file as CDC chunks + manifest into the store.
-//! - [`fetch`]: pulling a version from peers (only missing chunks) and exporting it.
+//! Storage and networking for iroh-share.
 
 pub mod fetch;
 pub mod node;
 pub mod publish;
 pub mod store;
 
-/// ALPN of the iroh-blobs transfer protocol this node speaks.
+pub use iroh_blobs::Hash;
+pub use iroh_blobs::api::Store;
+pub use iroh_blobs::store::fs::FsStore;
+pub use iroh_blobs::store::mem::MemStore;
+use iroh_share_core::chunk::ConfigError;
+use iroh_share_core::manifest::ManifestError;
+
 pub const BLOBS_ALPN: &[u8] = iroh_blobs::ALPN;
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error("blob store: {0}")]
+    Store(#[from] iroh_blobs::api::Error),
+    #[error("opening blob store at {path}: {message}")]
+    Open { path: String, message: String },
+    #[error(transparent)]
+    Manifest(#[from] ManifestError),
+    #[error(transparent)]
+    Chunker(#[from] ConfigError),
+    #[error("no tag or hash matching {0:?}")]
+    NotFound(String),
+    #[error("{0} is not an iroh-share version")]
+    NotAVersion(Hash),
+    #[error("chunk {index} ({hash}) is not in the local store")]
+    MissingChunk { index: usize, hash: Hash },
+    #[error("verification failed: {0}")]
+    Verification(String),
+}
+
+impl From<irpc::Error> for Error {
+    fn from(e: irpc::Error) -> Self {
+        Error::Store(e.into())
+    }
+}
+
+impl From<iroh_blobs::api::RequestError> for Error {
+    fn from(e: iroh_blobs::api::RequestError) -> Self {
+        Error::Store(e.into())
+    }
+}
+
+impl From<iroh_blobs::api::ExportBaoError> for Error {
+    fn from(e: iroh_blobs::api::ExportBaoError) -> Self {
+        Error::Store(e.into())
+    }
+}

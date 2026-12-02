@@ -26,6 +26,11 @@ cargo run -p share-cli -- --help
 
 # How much of NEW must a peer holding OLD fetch? (fixed vs CDC chunking)
 cargo run -p share-cli -- analyze OLD NEW [--cdc 16k --cdc 4k --fixed 16k] [--json]
+
+# Local store: chunk a file in as a version, list versions, reassemble one
+cargo run -p share-cli -- add game.pak --tag v1
+cargo run -p share-cli -- list
+cargo run -p share-cli -- export v1 out/        # tag or root hash; --force to overwrite
 ```
 
 Measurements so far are in [docs/results.md](docs/results.md).

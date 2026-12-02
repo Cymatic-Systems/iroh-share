@@ -1791,10 +1791,13 @@ dependencies = [
  "derive_more",
  "futures-buffered",
  "futures-util",
+ "getrandom 0.4.3",
+ "iroh",
  "irpc-derive",
  "n0-error",
  "n0-future",
  "noq",
+ "portable-atomic",
  "postcard",
  "rcgen",
  "rustls",
@@ -3290,9 +3293,13 @@ dependencies = [
 name = "share-node"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "iroh",
  "iroh-blobs",
+ "irpc",
+ "n0-future",
  "share-core",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
