@@ -9,6 +9,7 @@ pub use iroh_blobs::Hash;
 pub use iroh_blobs::api::Store;
 pub use iroh_blobs::store::fs::FsStore;
 pub use iroh_blobs::store::mem::MemStore;
+pub use iroh_blobs::ticket::BlobTicket;
 use iroh_share_core::chunk::ConfigError;
 use iroh_share_core::manifest::ManifestError;
 
@@ -36,6 +37,14 @@ pub enum Error {
     MissingChunk { index: usize, hash: Hash },
     #[error("verification failed: {0}")]
     Verification(String),
+    #[error("node key at {} is malformed: expected 32 bytes", .0.display())]
+    InvalidKey(std::path::PathBuf),
+    #[error("binding endpoint: {0}")]
+    Bind(#[from] iroh::endpoint::BindError),
+    #[error("connecting to provider: {0}")]
+    Connect(#[from] iroh::endpoint::ConnectError),
+    #[error("download: {0}")]
+    Get(#[from] iroh_blobs::get::GetError),
 }
 
 impl From<irpc::Error> for Error {

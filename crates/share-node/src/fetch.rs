@@ -1,10 +1,128 @@
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
+use iroh::Endpoint;
+use iroh::endpoint::Connection;
+use iroh_blobs::hashseq::HashSeq;
+use iroh_blobs::protocol::{ChunkRanges, GetRequest};
+use iroh_blobs::ticket::BlobTicket;
+use iroh_blobs::{BlobFormat, HashAndFormat};
 use iroh_share_core::manifest::ManifestMeta;
 use tokio::io::AsyncWriteExt;
 
 use crate::store::load_manifest;
 use crate::{Error, Hash, Result, Store};
+
+#[derive(Debug, Clone)]
+pub struct Fetched {
+    pub tag: String,
+    pub root: Hash,
+    pub meta: ManifestMeta,
+    /// Distinct chunks that were already in the local store.
+    pub reused_chunks: u64,
+    pub reused_bytes: u64,
+    /// Distinct chunks that had to come from the provider.
+    pub fetched_chunks: u64,
+    pub fetched_bytes: u64,
+    /// Payload bytes received, including the root and manifest blobs.
+    pub received_bytes: u64,
+}
+
+/// Downloads the version named by `ticket` into `store`, requesting only the chunks it lacks,
+/// and points `tag` (default: the manifest's file name) at it.
+pub async fn fetch(
+    store: &Store,
+    endpoint: &Endpoint,
+    ticket: &BlobTicket,
+    tag: Option<&str>,
+) -> Result<Fetched> {
+    let root = ticket.hash();
+    if ticket.format() != BlobFormat::HashSeq {
+        return Err(Error::NotAVersion(root));
+    }
+    let content = HashAndFormat::hash_seq(root);
+    // Protects partial downloads until the named tag is set.
+    let _guard = store.tags().temp_tag(content).await?;
+
+    let mut conn = None;
+    let mut received_bytes = 0;
+    // Root and manifest first, so an unsupported or malformed version fails before any chunks
+    // are downloaded and the reuse figures reflect the store as it was.
+    let head = GetRequest::builder()
+        .root(ChunkRanges::all())
+        .child(0, ChunkRanges::all())
+        .build(root);
+    received_bytes += get_missing(store, endpoint, ticket, &mut conn, head).await?;
+    let (seq, meta) = load_manifest(store, root).await?;
+
+    let mut fetched = Fetched {
+        tag: tag.unwrap_or(&meta.name).to_string(),
+        root,
+        meta,
+        reused_chunks: 0,
+        reused_bytes: 0,
+        fetched_chunks: 0,
+        fetched_bytes: 0,
+        received_bytes: 0,
+    };
+    count_reuse(store, &seq, &mut fetched).await?;
+
+    received_bytes += get_missing(store, endpoint, ticket, &mut conn, content.into()).await?;
+    if let Some(conn) = conn {
+        conn.close(0u32.into(), b"done");
+    }
+    fetched.received_bytes = received_bytes;
+    store.tags().set(&fetched.tag, content).await?;
+    Ok(fetched)
+}
+
+/// Requests whatever part of `request` is not stored locally, connecting on first need.
+async fn get_missing(
+    store: &Store,
+    endpoint: &Endpoint,
+    ticket: &BlobTicket,
+    conn: &mut Option<Connection>,
+    request: GetRequest,
+) -> Result<u64> {
+    let local = store
+        .remote()
+        .local_for_request(request)
+        .await
+        .map_err(std::io::Error::other)?;
+    if local.is_complete() {
+        return Ok(0);
+    }
+    let conn = match conn {
+        Some(c) => c,
+        None => conn.insert(
+            endpoint
+                .connect(ticket.addr().clone(), iroh_blobs::ALPN)
+                .await?,
+        ),
+    };
+    let stats = store
+        .remote()
+        .execute_get(conn.clone(), local.missing())
+        .await?;
+    Ok(stats.payload_bytes_read)
+}
+
+async fn count_reuse(store: &Store, seq: &HashSeq, fetched: &mut Fetched) -> Result<()> {
+    let mut seen = HashSet::new();
+    for (hash, &len) in seq.iter().skip(1).zip(&fetched.meta.chunk_lens) {
+        if !seen.insert(hash) {
+            continue;
+        }
+        if store.has(hash).await? {
+            fetched.reused_chunks += 1;
+            fetched.reused_bytes += u64::from(len);
+        } else {
+            fetched.fetched_chunks += 1;
+            fetched.fetched_bytes += u64::from(len);
+        }
+    }
+    Ok(())
+}
 
 /// Reassembles a version into `out`. The file only appears once its length and whole-file
 /// hash match the manifest; on failure nothing is left behind.

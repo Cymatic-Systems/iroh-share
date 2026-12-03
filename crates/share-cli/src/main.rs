@@ -23,5 +23,8 @@ async fn main() -> Result<()> {
         Command::Add(args) => commands::add::run(&data_dir?, args).await,
         Command::Export(args) => commands::export::run(&data_dir?, args).await,
         Command::List => commands::list::run(&data_dir?).await,
+        Command::Share(args) => commands::serve::share(&data_dir?, args).await,
+        Command::Serve => commands::serve::serve(&data_dir?).await,
+        Command::Fetch(args) => commands::fetch::run(&data_dir?, args).await,
     }
 }

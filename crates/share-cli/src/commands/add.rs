@@ -1,12 +1,19 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use iroh_share_node::publish::import;
+use iroh_share_node::Store;
+use iroh_share_node::publish::{Imported, import};
 
 use super::{fmt_bytes, with_store};
 use crate::cli::AddArgs;
 
 pub async fn run(data_dir: &Path, args: AddArgs) -> Result<()> {
+    let imported = with_store(data_dir, |store| async move { add(&store, &args).await }).await?;
+    report(&imported);
+    Ok(())
+}
+
+pub async fn add(store: &Store, args: &AddArgs) -> Result<Imported> {
     let strategy = args.strategy()?;
     let tag = match &args.tag {
         Some(t) => t.clone(),
@@ -17,13 +24,12 @@ pub async fn run(data_dir: &Path, args: AddArgs) -> Result<()> {
             .to_string_lossy()
             .into_owned(),
     };
-    let imported = with_store(data_dir, |store| async move {
-        import(&store, &args.file, strategy, &tag)
-            .await
-            .with_context(|| format!("adding {}", args.file.display()))
-    })
-    .await?;
+    import(store, &args.file, strategy, &tag)
+        .await
+        .with_context(|| format!("adding {}", args.file.display()))
+}
 
+pub fn report(imported: &Imported) {
     let total = imported.meta.chunk_lens.len();
     println!(
         "added   {} ({}) as {:?}",
@@ -38,5 +44,4 @@ pub async fn run(data_dir: &Path, args: AddArgs) -> Result<()> {
         fmt_bytes(imported.added_bytes),
         imported.reused_chunks()
     );
-    Ok(())
 }
