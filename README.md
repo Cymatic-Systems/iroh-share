@@ -56,4 +56,6 @@ or `RUST_LOG`.
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+# Peer transfer between two containers via n0's public relays (needs Docker + internet)
+cargo test -p share-cli --test containers -- --ignored
 ```

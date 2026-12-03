@@ -3,6 +3,10 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
+use common::pseudo_random;
+
+mod common;
+
 fn iroh_share(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_iroh-share"))
         .args(args)
@@ -12,18 +16,6 @@ fn iroh_share(args: &[&str]) -> Output {
 }
 
 /// Deterministic pseudo-random bytes (xorshift64*). Incompressible, like the spike's input.
-fn pseudo_random(seed: u64, len: usize) -> Vec<u8> {
-    let mut x = seed | 1;
-    (0..len)
-        .map(|_| {
-            x ^= x >> 12;
-            x ^= x << 25;
-            x ^= x >> 27;
-            (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8
-        })
-        .collect()
-}
-
 fn write_pair(dir: &Path) -> (String, String) {
     let v1 = pseudo_random(11, 1 << 20);
     let mut v2 = v1.clone();
