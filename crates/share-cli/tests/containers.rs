@@ -1,4 +1,4 @@
-//! The real binary in two containers, each on its own Docker network, so the peers can only
+//! The real binary in three containers, each on its own Docker network, so the peers can only
 //! reach each other through n0's relays or hole punching, like machines on different LANs.
 //!
 //! Needs Docker and internet access: `cargo test -p share-cli --test containers -- --ignored`
@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use common::pseudo_random;
 use iroh_share_core::analyze::compare;
 use iroh_share_core::chunk::{ChunkerConfig, KIB, Strategy};
+use iroh_share_node::SecretKey;
 use testcontainers::core::{AccessMode, CmdWaitFor, ExecCommand, Mount, WaitFor};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, ContainerRequest, GenericImage, ImageExt};
@@ -121,6 +122,26 @@ fn chunk_counts(fetch_stdout: &str) -> (u64, u64) {
     (before("fetched"), before("reused"))
 }
 
+/// `(provider, chunks)` from fetch's `from    <id>  N chunks (..)` lines.
+fn served_by(fetch_stdout: &str) -> Vec<(String, u64)> {
+    fetch_stdout
+        .lines()
+        .filter_map(|l| l.strip_prefix("from"))
+        .map(|l| {
+            let words: Vec<&str> = l.split_whitespace().collect();
+            (words[0].to_string(), words[1].parse().unwrap())
+        })
+        .collect()
+}
+
+fn node_id(data_dir: &Path) -> String {
+    let key: [u8; 32] = std::fs::read(data_dir.join("secret.key"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    SecretKey::from_bytes(&key).public().to_string()
+}
+
 #[tokio::test]
 #[ignore = "needs Docker and internet access (n0 relays)"]
 async fn fetch_between_containers_on_separate_networks() {
@@ -197,10 +218,39 @@ async fn fetch_between_containers_on_separate_networks() {
     assert!(reused > 0, "{out}");
     assert!(std::fs::read(root.join("out/v2/game.pak")).unwrap() == v2);
 
+    // The fetcher now serves too; a third node pulls from both, finding it by node ID alone.
+    let serving = ExecCommand::new(["iroh-share", "serve"])
+        .with_cmd_ready_condition(CmdWaitFor::message_on_stderr(SERVING));
+    let _serving = tokio::time::timeout(EXEC_TIMEOUT, fetcher.exec(serving))
+        .await
+        .expect("fetcher serve timed out")
+        .unwrap();
+    let fetcher_id = node_id(&root.join("fetcher-data"));
+    let joiner = peer(image(), root, "joiner", &run_id)
+        .with_mount(Mount::bind_mount(path_str(&root.join("out")), "/out"))
+        .with_cmd(["sleep", "infinity"])
+        .start()
+        .await
+        .unwrap();
+    std::fs::create_dir(root.join("out/v3")).unwrap();
+    let out = iroh_share(&joiner, &["fetch", t2, "/out/v3/", "--from", &fetcher_id])
+        .await
+        .ok(&logs(&provider).await);
+    let served = served_by(&out);
+    assert_eq!(served.len(), 2, "{out}");
+    assert!(served.iter().any(|(id, _)| *id == fetcher_id), "{out}");
+    assert_eq!(
+        chunk_counts(&out).0,
+        served.iter().map(|(_, n)| n).sum::<u64>(),
+        "{out}"
+    );
+    assert!(std::fs::read(root.join("out/v3/game.pak")).unwrap() == v2);
+
     // A complete local version needs no provider.
     provider.stop().await.unwrap();
-    let out = iroh_share(&fetcher, &["fetch", t2, "/out/v2/", "--force"])
+    fetcher.stop().await.unwrap();
+    let out = iroh_share(&joiner, &["fetch", t2, "/out/v3/", "--force"])
         .await
-        .ok("re-fetch with the provider stopped");
+        .ok("re-fetch with the providers stopped");
     assert_eq!(chunk_counts(&out).0, 0, "{out}");
 }

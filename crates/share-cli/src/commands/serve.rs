@@ -40,7 +40,7 @@ pub async fn serve(data_dir: &Path) -> Result<()> {
     .await
 }
 
-async fn start(data_dir: &Path, store: &Store) -> Result<Node> {
+pub(super) async fn start(data_dir: &Path, store: &Store) -> Result<Node> {
     let key = load_or_create_secret_key(data_dir).context("loading the node key")?;
     let node = Node::spawn(bind_endpoint(key).await?, store);
     if !node.wait_online(ONLINE_TIMEOUT).await {
@@ -49,7 +49,7 @@ async fn start(data_dir: &Path, store: &Store) -> Result<Node> {
     Ok(node)
 }
 
-async fn serve_until_ctrl_c(node: Node) -> Result<()> {
+pub(super) async fn serve_until_ctrl_c(node: Node) -> Result<()> {
     eprintln!("serving; press Ctrl-C to stop");
     let signal = tokio::signal::ctrl_c().await;
     node.shutdown().await?;
