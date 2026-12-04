@@ -31,7 +31,18 @@ cargo run -p share-cli -- analyze OLD NEW [--cdc 16k --cdc 4k --fixed 16k] [--js
 cargo run -p share-cli -- add game.pak --tag v1
 cargo run -p share-cli -- list
 cargo run -p share-cli -- export v1 out/        # tag or root hash; --force to overwrite
+
+# Between peers: the provider prints a ticket and serves until Ctrl-C
+cargo run -p share-cli -- share game.pak --tag v2
+cargo run -p share-cli -- serve                 # or serve every stored version
+# On the other machine: fetch only the missing chunks, then write the file
+cargo run -p share-cli -- fetch <TICKET> out/
 ```
+
+Peers find each other through n0's public relays and address lookup, keyed by a node ID that is
+stable per data directory (`secret.key`). Anyone holding a ticket, or the node ID and a hash, can
+download from a serving node; access control is planned for later. Only one process can use a
+data directory at a time, so stop `serve` before running `add` against the same store.
 
 Measurements so far are in [docs/results.md](docs/results.md).
 
@@ -45,4 +56,6 @@ or `RUST_LOG`.
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+# Peer transfer between two containers via n0's public relays (needs Docker + internet)
+cargo test -p share-cli --test containers -- --ignored
 ```

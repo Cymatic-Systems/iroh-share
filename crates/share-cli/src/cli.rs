@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use clap::{ArgAction, Args, Parser, Subcommand};
 use iroh_share_core::chunk::{ChunkerConfig, KIB, Strategy};
+use iroh_share_node::BlobTicket;
 
 /// Delta-based artifact sharing over iroh, using content-defined chunking.
 #[derive(Debug, Parser)]
@@ -36,6 +37,12 @@ pub enum Command {
     Export(ExportArgs),
     /// List stored versions.
     List,
+    /// Add a file, print a ticket for it and serve until Ctrl-C.
+    Share(AddArgs),
+    /// Serve every stored version until Ctrl-C, printing a ticket for each.
+    Serve,
+    /// Download a version from a ticket, fetching only the chunks not already stored.
+    Fetch(FetchArgs),
 }
 
 #[derive(Debug, Args)]
@@ -68,6 +75,24 @@ pub struct ExportArgs {
     /// Output file, or a directory to write the version's original file name into.
     /// Defaults to the current directory.
     pub out: Option<PathBuf>,
+
+    /// Overwrite the output file if it exists.
+    #[arg(long)]
+    pub force: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct FetchArgs {
+    /// Ticket printed by `share` or `serve` on the providing node.
+    pub ticket: BlobTicket,
+
+    /// Output file, or a directory to write the version's original file name into.
+    /// Defaults to the current directory.
+    pub out: Option<PathBuf>,
+
+    /// Tag to store the version under. Defaults to the version's file name.
+    #[arg(long)]
+    pub tag: Option<String>,
 
     /// Overwrite the output file if it exists.
     #[arg(long)]
@@ -180,6 +205,11 @@ mod tests {
     #[test]
     fn verbose_and_quiet_conflict() {
         assert!(Cli::try_parse_from(["iroh-share", "-v", "-q", "info"]).is_err());
+    }
+
+    #[test]
+    fn fetch_rejects_malformed_ticket() {
+        assert!(Cli::try_parse_from(["iroh-share", "fetch", "blobnotaticket"]).is_err());
     }
 
     #[test]

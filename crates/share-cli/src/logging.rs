@@ -14,12 +14,12 @@ pub fn init(verbose: u8, quiet: bool) {
         .init();
 }
 
-/// The global level stays quiet, because iroh is chatty, while our own crates get louder with
-/// each `-v`.
+/// Dependencies stay quiet, because iroh warns about routine network conditions, while our own
+/// crates get louder with each `-v`.
 fn default_directives(verbose: u8, quiet: bool) -> String {
     let (global, ours) = match (quiet, verbose) {
         (true, _) => return "error".to_string(),
-        (false, 0) => ("warn", "info"),
+        (false, 0) => ("error", "info"),
         (false, 1) => ("warn", "debug"),
         (false, 2) => ("info", "trace"),
         (false, _) => return "trace".to_string(),
@@ -46,7 +46,7 @@ mod tests {
     fn default_level() {
         assert_eq!(
             default_directives(0, false),
-            "warn,iroh_share=info,iroh_share_core=info,iroh_share_node=info"
+            "error,iroh_share=info,iroh_share_core=info,iroh_share_node=info"
         );
     }
 }

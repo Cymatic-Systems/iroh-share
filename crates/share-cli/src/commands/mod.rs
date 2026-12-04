@@ -1,8 +1,10 @@
 pub mod add;
 pub mod analyze;
 pub mod export;
+pub mod fetch;
 pub mod info;
 pub mod list;
+pub mod serve;
 
 use std::future::Future;
 use std::path::Path;
