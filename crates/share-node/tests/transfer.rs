@@ -144,6 +144,14 @@ async fn second_version_fetches_only_new_chunks() {
     assert_eq!(first.served[0].provider, provider.id());
     assert_eq!(first.served[0].chunks, first.fetched_chunks);
     assert_eq!(first.served[0].bytes, first.fetched_bytes);
+    assert!(
+        first.served[0]
+            .paths
+            .iter()
+            .any(|p| matches!(p, iroh::TransportAddr::Ip(a) if a.ip().is_loopback())),
+        "{:?}",
+        first.served[0].paths
+    );
     assert_eq!(fetcher.exported(dir.path(), r1).await, v1);
 
     let r2 = provider.publish(dir.path(), "game.pak", &v2).await;

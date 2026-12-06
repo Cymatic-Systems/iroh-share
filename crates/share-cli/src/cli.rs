@@ -37,9 +37,9 @@ pub enum Command {
     Export(ExportArgs),
     /// List stored versions.
     List,
-    /// Add a file, print a ticket for it and serve until Ctrl-C.
+    /// Add a file, print a ticket for it and serve until Ctrl-C or SIGTERM.
     Share(AddArgs),
-    /// Serve every stored version until Ctrl-C, printing a ticket for each.
+    /// Serve every stored version until Ctrl-C or SIGTERM, printing a ticket for each.
     Serve,
     /// Download a version, fetching only the chunks not already stored.
     Fetch(FetchArgs),

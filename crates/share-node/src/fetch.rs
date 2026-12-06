@@ -3,7 +3,8 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use iroh::address_lookup::MemoryLookup;
-use iroh::{Endpoint, EndpointAddr, EndpointId};
+use iroh::endpoint::TransportAddrUsage;
+use iroh::{Endpoint, EndpointAddr, EndpointId, TransportAddr};
 use iroh_blobs::api::downloader::{
     DownloadProgress, DownloadProgressItem, DownloadRequest, Downloader, Shuffled, SplitStrategy,
 };
@@ -89,6 +90,8 @@ pub struct Served {
     pub provider: EndpointId,
     pub chunks: u64,
     pub bytes: u64,
+    /// The relay or direct addresses in use when the download finished.
+    pub paths: Vec<TransportAddr>,
 }
 
 /// Downloads the version described by `source` into `store`, requesting only the chunks it
@@ -148,6 +151,9 @@ pub async fn fetch(
     if !missing.is_empty() {
         fetched.served =
             download_chunks(&downloader, &missing, providers, &mut on_progress).await?;
+        for s in &mut fetched.served {
+            s.paths = active_paths(endpoint, s.provider).await;
+        }
         let mut still_missing = 0;
         for hash in missing.keys() {
             if !store.has(*hash).await? {
@@ -186,6 +192,7 @@ async fn download_chunks(
             provider,
             chunks: 0,
             bytes: 0,
+            paths: Vec::new(),
         });
         s.chunks += 1;
         s.bytes += u64::from(len);
@@ -193,6 +200,16 @@ async fn download_chunks(
         on_progress(FetchProgress::Received(received));
     }
     Ok(served.into_values().collect())
+}
+
+async fn active_paths(endpoint: &Endpoint, id: EndpointId) -> Vec<TransportAddr> {
+    let Some(info) = endpoint.remote_info(id).await else {
+        return Vec::new();
+    };
+    info.into_addrs()
+        .filter(|a| matches!(a.usage(), TransportAddrUsage::Active))
+        .map(Into::into)
+        .collect()
 }
 
 /// The provider that supplied the chunk, if one did.

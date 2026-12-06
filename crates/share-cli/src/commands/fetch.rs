@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use iroh_share_node::fetch::{FetchProgress, Fetched, Source, export, fetch, target_path};
 use iroh_share_node::node::{bind_endpoint, load_or_create_secret_key};
-use iroh_share_node::{Endpoint, Store};
+use iroh_share_node::{Endpoint, Store, TransportAddr};
 
 use super::{fmt_bytes, serve, with_store};
 use crate::cli::FetchArgs;
@@ -29,7 +29,7 @@ pub async fn run(data_dir: &Path, args: FetchArgs) -> Result<()> {
             match fetch_and_export(&store, node.endpoint(), &source, &args).await {
                 Ok(fetched) => {
                     println!("ticket  {}", node.ticket(fetched.root));
-                    serve::serve_until_ctrl_c(node).await
+                    serve::serve_until_stopped(node).await
                 }
                 Err(e) => {
                     node.shutdown().await?;
@@ -103,12 +103,26 @@ fn report(fetched: &Fetched, out: &Path) {
         fmt_bytes(fetched.reused_bytes)
     );
     for s in &fetched.served {
+        let paths: Vec<String> = s.paths.iter().map(fmt_path).collect();
         println!(
-            "from    {}  {} chunks ({})",
+            "from    {}  {} chunks ({})  via {}",
             s.provider,
             s.chunks,
-            fmt_bytes(s.bytes)
+            fmt_bytes(s.bytes),
+            if paths.is_empty() {
+                "unknown".into()
+            } else {
+                paths.join(", ")
+            }
         );
     }
     println!("wrote   {}", out.display());
+}
+
+fn fmt_path(addr: &TransportAddr) -> String {
+    match addr {
+        TransportAddr::Relay(url) => format!("relay {url}"),
+        TransportAddr::Ip(addr) => format!("direct {addr}"),
+        other => format!("{other:?}"),
+    }
 }

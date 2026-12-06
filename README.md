@@ -32,7 +32,7 @@ cargo run -p share-cli -- add game.pak --tag v1
 cargo run -p share-cli -- list
 cargo run -p share-cli -- export v1 out/        # tag or root hash; --force to overwrite
 
-# Between peers: the provider prints a ticket and serves until Ctrl-C
+# Between peers: the provider prints a ticket and serves until Ctrl-C or SIGTERM
 cargo run -p share-cli -- share game.pak --tag v2
 cargo run -p share-cli -- serve                 # or serve every stored version
 # On the other machine: fetch only the missing chunks, then write the file
@@ -62,6 +62,8 @@ or `RUST_LOG`.
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-# Peer transfer between three containers via n0's public relays (needs Docker + internet)
-cargo test -p share-cli --test containers -- --ignored
+# Peer transfer between three containers via n0's public relays (needs Docker + internet).
+# Logs every command and its output, ending with a summary; also saved to target/tmp/containers-*.log.
+# RUST_LOG (e.g. RUST_LOG=iroh_share=debug,iroh=info) is passed through to the containers.
+cargo test -p share-cli --test containers -- --ignored --nocapture
 ```

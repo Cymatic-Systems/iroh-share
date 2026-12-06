@@ -11,14 +11,14 @@ use crate::cli::AddArgs;
 
 const ONLINE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// `share`: add a file, print its ticket and serve until Ctrl-C.
+/// `share`: add a file, print its ticket and serve until stopped.
 pub async fn share(data_dir: &Path, args: AddArgs) -> Result<()> {
     with_store(data_dir, |store| async move {
         let imported = add::add(&store, &args).await?;
         add::report(&imported);
         let node = start(data_dir, &store).await?;
         println!("ticket  {}", node.ticket(imported.root));
-        serve_until_ctrl_c(node).await
+        serve_until_stopped(node).await
     })
     .await
 }
@@ -35,7 +35,7 @@ pub async fn serve(data_dir: &Path) -> Result<()> {
         for v in versions {
             println!("{} ({})  {}", v.tag, v.meta.name, node.ticket(v.root));
         }
-        serve_until_ctrl_c(node).await
+        serve_until_stopped(node).await
     })
     .await
 }
@@ -49,9 +49,25 @@ pub(super) async fn start(data_dir: &Path, store: &Store) -> Result<Node> {
     Ok(node)
 }
 
-pub(super) async fn serve_until_ctrl_c(node: Node) -> Result<()> {
+pub(super) async fn serve_until_stopped(node: Node) -> Result<()> {
     eprintln!("serving; press Ctrl-C to stop");
-    let signal = tokio::signal::ctrl_c().await;
+    let signal = shutdown_signal().await;
+    eprintln!("stopping");
     node.shutdown().await?;
     Ok(signal?)
+}
+
+/// Ctrl-C, or SIGTERM from a service manager or `docker stop`.
+async fn shutdown_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate())?;
+        tokio::select! {
+            r = tokio::signal::ctrl_c() => r,
+            _ = term.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
 }

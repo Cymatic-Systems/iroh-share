@@ -5,7 +5,7 @@ pub mod node;
 pub mod publish;
 pub mod store;
 
-pub use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
+pub use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey, TransportAddr};
 pub use iroh_blobs::api::Store;
 pub use iroh_blobs::store::fs::FsStore;
 pub use iroh_blobs::store::mem::MemStore;
