@@ -638,11 +638,16 @@ async fn channel_between_containers_on_separate_networks() {
         converged.push((who, 2, waited));
     }
 
-    t.step("late subscriber joins; expect #2 directly");
+    t.step("late subscriber joins; expect #2 directly, from the publisher and subscribers");
     let (request, out_late) = subscriber("late");
     let late = request.start().await.unwrap();
     t.name_node(node_id(&root.join("late-data")), "late");
-    let running = [("publisher", &publisher), ("late", &late)];
+    let running = [
+        ("publisher", &publisher),
+        ("sub-a", &sub_a),
+        ("sub-b", &sub_b),
+        ("late", &late),
+    ];
     let waited = wait_until(&t, &running, "late to get #2", || {
         file_is(&out_late.join("game.pak"), &v2) && !hook_calls(&out_late).is_empty()
     })
@@ -685,6 +690,18 @@ async fn channel_between_containers_on_separate_networks() {
         hook_calls(&out_late),
         [(2, roots[1].clone())],
         "late skips #1"
+    );
+    let late_stdout = &outputs.iter().find(|(w, _)| *w == "late").unwrap().1;
+    let subscribers = [
+        node_id(&root.join("sub-a-data")),
+        node_id(&root.join("sub-b-data")),
+    ];
+    let late_served = &subscriber_reports(late_stdout)[0].1.served;
+    assert!(
+        late_served
+            .iter()
+            .any(|(provider, chunks, _)| subscribers.contains(provider) && *chunks > 0),
+        "late fetched nothing from sub-a or sub-b: {late_served:?}"
     );
 
     t.step("stop everything");

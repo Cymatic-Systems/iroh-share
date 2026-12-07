@@ -61,10 +61,12 @@ ticket. The publisher signs each announcement (channel, sequence number, root ha
 over iroh-gossip; subscribers ignore anything not signed by a listed publisher. A subscriber that
 joins late, or misses a message, catches up by asking peers for the channel's recent history
 (every 30 s by default, `--pull-interval`) and skips straight to the newest version. After
-fetching, subscribers announce that they hold the version, so later subscribers fetch from them
-as well as from the publisher. The `--exec` hook runs through `sh -c` with `IROH_SHARE_CHANNEL`,
-`IROH_SHARE_SEQ`, `IROH_SHARE_ROOT` and `IROH_SHARE_FILE` set. Channel history is kept under
-`channels/` in the data directory, so a restarted publisher continues the sequence.
+fetching, subscribers announce that they hold the version. Every peer, the publisher included,
+remembers these and passes them on with the history, so later subscribers, even ones that join
+after the announcement, fetch from them as well as from the publisher. The `--exec` hook runs
+through `sh -c` with `IROH_SHARE_CHANNEL`, `IROH_SHARE_SEQ`, `IROH_SHARE_ROOT` and
+`IROH_SHARE_FILE` set. Channel history is kept under `channels/` in the data directory, so a
+restarted publisher continues the sequence.
 
 Measurements so far are in [docs/results.md](docs/results.md).
 

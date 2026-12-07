@@ -210,16 +210,21 @@ async fn late_joiner_catches_up_by_pull() {
     .await
     .unwrap();
     assert_eq!(
-        history.iter().map(Announced::seq).collect::<Vec<_>>(),
+        history
+            .announcements
+            .iter()
+            .map(Announced::seq)
+            .collect::<Vec<_>>(),
         [1, 2]
     );
+    assert!(history.holders.is_empty());
 
     let mut sub = late.subscribe(&ticket, push_only()).await;
     let (got, _) = late.follow(&mut sub).await;
     assert_eq!(got, second, "skips straight to the newest version");
     assert_eq!(late.exported(dir.path(), &got).await, v2);
 
-    // Subscribers answer pulls too, for the versions they hold.
+    // Subscribers answer pulls too, for the versions they hold, and name themselves as holders.
     let other = Peer::new().await;
     let from_subscriber = pull(
         other.node.endpoint(),
@@ -230,7 +235,46 @@ async fn late_joiner_catches_up_by_pull() {
     )
     .await
     .unwrap();
-    assert_eq!(from_subscriber, [second]);
+    assert_eq!(from_subscriber.announcements, std::slice::from_ref(&second));
+    let holders: Vec<_> = from_subscriber
+        .holders
+        .iter()
+        .map(|h| (h.peer, h.seq, h.root))
+        .collect();
+    assert_eq!(holders, [(late.node.endpoint().id(), 2, second.root())]);
+}
+
+#[tokio::test]
+async fn late_joiner_fetches_from_subscribers_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let (p, a) = (Peer::new().await, Peer::new().await);
+    let (publisher, ticket) = publisher(&p).await;
+    let mut sub_a = a.subscribe(&ticket, push_only()).await;
+    let (v1, _) = versions();
+    let first = publish(&p, &publisher, dir.path(), &v1).await;
+    a.follow(&mut sub_a).await;
+
+    // `a` says it holds #1 over gossip; the publisher remembers and passes that on in pulls.
+    let a_id = a.node.endpoint().id();
+    tokio::time::timeout(WAIT, async {
+        while p.node.channels().holders(CHANNEL, first.root()) != [a_id] {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the publisher never heard that a holds #1");
+
+    let late = Peer::new().await;
+    let mut sub = late.subscribe(&ticket, push_only()).await;
+    let (got, fetched) = late.follow(&mut sub).await;
+    assert_eq!(got, first);
+    let served: Vec<_> = fetched.served.iter().map(|s| s.provider).collect();
+    assert!(
+        served.contains(&a_id),
+        "nothing from the subscriber: {served:?}"
+    );
+    assert!(served.contains(&p.node.endpoint().id()), "{served:?}");
+    assert_eq!(late.exported(dir.path(), &got).await, v1);
 }
 
 #[tokio::test]
