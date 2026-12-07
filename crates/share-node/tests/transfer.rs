@@ -11,6 +11,7 @@ use iroh_blobs::ticket::BlobTicket;
 use iroh_share_core::analyze::compare;
 use iroh_share_core::chunk::{ChunkerConfig, Strategy, chunks};
 use iroh_share_core::manifest::ManifestBuilder;
+use iroh_share_node::channel::Channels;
 use iroh_share_node::fetch::{FetchProgress, Fetched, Source, export, fetch};
 use iroh_share_node::node::{Node, load_or_create_secret_key};
 use iroh_share_node::publish::import;
@@ -52,7 +53,7 @@ impl Peer {
     async fn new(store: impl Into<Store>) -> Self {
         let store = store.into();
         Self {
-            node: Node::spawn(loopback_endpoint().await, &store),
+            node: Node::spawn(loopback_endpoint().await, &store, Channels::in_memory()),
             store,
         }
     }

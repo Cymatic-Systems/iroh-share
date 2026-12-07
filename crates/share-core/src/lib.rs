@@ -4,8 +4,10 @@
 //! - [`manifest`]: the per-version metadata blob stored as the first child of a version's
 //!   `HashSeq`.
 //! - [`analyze`]: dedup/overlap analysis between two file versions (port of the research spike).
+//! - [`channel`]: the payloads of version channels (announcements, provider hints).
 
 pub mod analyze;
+pub mod channel;
 pub mod chunk;
 pub mod manifest;
 

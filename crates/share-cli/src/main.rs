@@ -26,5 +26,7 @@ async fn main() -> Result<()> {
         Command::Share(args) => commands::serve::share(&data_dir?, args).await,
         Command::Serve => commands::serve::serve(&data_dir?).await,
         Command::Fetch(args) => commands::fetch::run(&data_dir?, args).await,
+        Command::Publish(args) => commands::publish::run(&data_dir?, args).await,
+        Command::Subscribe(args) => commands::subscribe::run(&data_dir?, args).await,
     }
 }

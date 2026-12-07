@@ -2045,6 +2045,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "iroh-gossip"
+version = "0.103.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "74c4170847b5603f489c4d7771f1e7b263fa63a2521dbbb747601931987aa777"
+dependencies = [
+ "blake3",
+ "bytes",
+ "data-encoding",
+ "derive_more",
+ "hex",
+ "indexmap 2.14.2",
+ "iroh",
+ "iroh-base",
+ "iroh-metrics",
+ "n0-error",
+ "n0-future",
+ "postcard",
+ "rand 0.10.4",
+ "rustc-hash",
+ "serde",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "iroh-io"
 version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2585,6 +2611,7 @@ version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "96c2215d16de3a55894583a539e6b151fb45236c3a6da45a18a40af73dc00636"
 dependencies = [
+ "anyhow",
  "n0-error-macros",
  "spez",
 ]
@@ -4052,10 +4079,15 @@ name = "share-node"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "bytes",
  "iroh",
  "iroh-blobs",
+ "iroh-gossip",
+ "iroh-tickets",
  "irpc",
  "n0-future",
+ "postcard",
+ "serde",
  "share-core",
  "tempfile",
  "thiserror 2.0.21",

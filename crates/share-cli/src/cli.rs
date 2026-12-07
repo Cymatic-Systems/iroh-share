@@ -1,8 +1,10 @@
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::{ArgAction, Args, Parser, Subcommand};
 use iroh_share_core::chunk::{ChunkerConfig, KIB, Strategy};
+use iroh_share_node::channel::ChannelTicket;
 use iroh_share_node::{BlobTicket, EndpointAddr, EndpointId};
 
 /// Delta-based artifact sharing over iroh, using content-defined chunking.
@@ -43,6 +45,10 @@ pub enum Command {
     Serve,
     /// Download a version, fetching only the chunks not already stored.
     Fetch(FetchArgs),
+    /// Publish a file as the next version of a channel and serve until Ctrl-C or SIGTERM.
+    Publish(PublishArgs),
+    /// Follow a channel: fetch each new version into a directory, optionally running a command.
+    Subscribe(SubscribeArgs),
 }
 
 #[derive(Debug, Args)]
@@ -105,6 +111,56 @@ pub struct FetchArgs {
     /// Keep serving the store afterwards, so others can fetch from this node too.
     #[arg(long)]
     pub serve: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct PublishArgs {
+    /// Channel name, e.g. svc-a/release.
+    pub channel: String,
+
+    pub file: PathBuf,
+
+    /// Publish again whenever the file changes. Replace it atomically (write, then rename) so a
+    /// half-written file is never published.
+    #[arg(long)]
+    pub watch: bool,
+
+    /// How often --watch checks the file.
+    #[arg(long, value_name = "DURATION", value_parser = parse_duration, default_value = "1s")]
+    pub poll: Duration,
+
+    /// CDC average chunk size (e.g. 16k).
+    #[arg(long = "cdc", value_name = "AVG", value_parser = parse_size, default_value = "16k")]
+    pub cdc: u32,
+}
+
+impl PublishArgs {
+    pub fn add_args(&self) -> AddArgs {
+        AddArgs {
+            file: self.file.clone(),
+            tag: Some(self.channel.clone()),
+            cdc: self.cdc,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct SubscribeArgs {
+    /// Ticket printed by `publish`.
+    pub ticket: ChannelTicket,
+
+    /// Directory to write each version into, under its original file name.
+    #[arg(long, value_name = "DIR")]
+    pub out_dir: PathBuf,
+
+    /// Shell command to run after each new version is written. It gets IROH_SHARE_CHANNEL,
+    /// IROH_SHARE_SEQ, IROH_SHARE_ROOT and IROH_SHARE_FILE in its environment.
+    #[arg(long, value_name = "CMD")]
+    pub exec: Option<String>,
+
+    /// How often to ask the publishers for their latest version, in case a push was missed.
+    #[arg(long, value_name = "DURATION", value_parser = parse_duration, default_value = "30s")]
+    pub pull_interval: Duration,
 }
 
 #[derive(Debug, Args)]
@@ -175,6 +231,28 @@ fn parse_provider(s: &str) -> Result<EndpointAddr, String> {
     s.parse::<EndpointId>()
         .map(EndpointAddr::from)
         .map_err(|_| format!("{s:?} is neither a node ID nor a ticket"))
+}
+
+fn parse_duration(s: &str) -> Result<Duration, String> {
+    let s = s.trim();
+    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let (num, unit) = s.split_at(split);
+    let num: u64 = num
+        .parse()
+        .map_err(|_| format!("invalid duration {s:?}: expected e.g. 500ms, 30s or 2m"))?;
+    match unit {
+        "ms" => Ok(Duration::from_millis(num)),
+        "" | "s" => Ok(Duration::from_secs(num)),
+        "m" => Ok(Duration::from_secs(num * 60)),
+        other => Err(format!("unknown duration unit {other:?} in {s:?}")),
+    }
+    .and_then(|d| {
+        if d.is_zero() {
+            Err("duration must be positive".to_string())
+        } else {
+            Ok(d)
+        }
+    })
 }
 
 fn parse_size(s: &str) -> Result<u32, String> {
@@ -252,6 +330,23 @@ mod tests {
         assert_eq!(args.providers.len(), 2);
         assert!(args.providers.iter().all(|a| a.id.to_string() == id));
         assert!(parse("nope").is_err());
+    }
+
+    #[test]
+    fn durations_parse() {
+        assert_eq!(parse_duration("500ms"), Ok(Duration::from_millis(500)));
+        assert_eq!(parse_duration("30s"), Ok(Duration::from_secs(30)));
+        assert_eq!(parse_duration("2"), Ok(Duration::from_secs(2)));
+        assert_eq!(parse_duration("2m"), Ok(Duration::from_secs(120)));
+        for bad in ["", "0s", "s", "1h", "-1s", "1.5s"] {
+            assert!(parse_duration(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn subscribe_requires_out_dir_and_valid_ticket() {
+        let argv = ["iroh-share", "subscribe", "channelnope", "--out-dir", "x"];
+        assert!(Cli::try_parse_from(argv).is_err());
     }
 
     #[test]

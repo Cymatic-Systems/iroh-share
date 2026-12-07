@@ -86,7 +86,7 @@ async fn fetch_and_export(
     Ok(fetched)
 }
 
-fn report(fetched: &Fetched, out: &Path) {
+pub(super) fn report(fetched: &Fetched, out: &Path) {
     println!(
         "fetched {} ({}) as {:?}",
         fetched.meta.name,
