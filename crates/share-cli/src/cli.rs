@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use clap::{ArgAction, Args, Parser, Subcommand};
 use iroh_share_core::chunk::{ChunkerConfig, KIB, Strategy};
-use iroh_share_node::BlobTicket;
+use iroh_share_node::{BlobTicket, EndpointAddr, EndpointId};
 
 /// Delta-based artifact sharing over iroh, using content-defined chunking.
 #[derive(Debug, Parser)]
@@ -37,11 +37,11 @@ pub enum Command {
     Export(ExportArgs),
     /// List stored versions.
     List,
-    /// Add a file, print a ticket for it and serve until Ctrl-C.
+    /// Add a file, print a ticket for it and serve until Ctrl-C or SIGTERM.
     Share(AddArgs),
-    /// Serve every stored version until Ctrl-C, printing a ticket for each.
+    /// Serve every stored version until Ctrl-C or SIGTERM, printing a ticket for each.
     Serve,
-    /// Download a version from a ticket, fetching only the chunks not already stored.
+    /// Download a version, fetching only the chunks not already stored.
     Fetch(FetchArgs),
 }
 
@@ -90,6 +90,10 @@ pub struct FetchArgs {
     /// Defaults to the current directory.
     pub out: Option<PathBuf>,
 
+    /// Another node to download from: its node ID, or any ticket it printed. Repeatable.
+    #[arg(long = "from", value_name = "PROVIDER", value_parser = parse_provider)]
+    pub providers: Vec<EndpointAddr>,
+
     /// Tag to store the version under. Defaults to the version's file name.
     #[arg(long)]
     pub tag: Option<String>,
@@ -97,6 +101,10 @@ pub struct FetchArgs {
     /// Overwrite the output file if it exists.
     #[arg(long)]
     pub force: bool,
+
+    /// Keep serving the store afterwards, so others can fetch from this node too.
+    #[arg(long)]
+    pub serve: bool,
 }
 
 #[derive(Debug, Args)]
@@ -160,6 +168,15 @@ fn default_data_dir() -> Option<PathBuf> {
         .map(|dirs| dirs.data_dir().to_path_buf())
 }
 
+fn parse_provider(s: &str) -> Result<EndpointAddr, String> {
+    if let Ok(ticket) = s.parse::<BlobTicket>() {
+        return Ok(ticket.addr().clone());
+    }
+    s.parse::<EndpointId>()
+        .map(EndpointAddr::from)
+        .map_err(|_| format!("{s:?} is neither a node ID nor a ticket"))
+}
+
 fn parse_size(s: &str) -> Result<u32, String> {
     let s = s.trim();
     let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
@@ -210,6 +227,31 @@ mod tests {
     #[test]
     fn fetch_rejects_malformed_ticket() {
         assert!(Cli::try_parse_from(["iroh-share", "fetch", "blobnotaticket"]).is_err());
+    }
+
+    #[test]
+    fn fetch_providers_parse() {
+        use iroh_share_node::{BlobFormat, Hash, SecretKey};
+        let id = SecretKey::generate().public();
+        let ticket = BlobTicket::new(id.into(), Hash::new(b"v"), BlobFormat::HashSeq).to_string();
+        let id = id.to_string();
+        let parse = |from: &str| {
+            Cli::try_parse_from([
+                "iroh-share",
+                "fetch",
+                &ticket,
+                "--from",
+                &ticket,
+                "--from",
+                from,
+            ])
+        };
+        let Command::Fetch(args) = parse(&id).unwrap().command else {
+            panic!("not fetch");
+        };
+        assert_eq!(args.providers.len(), 2);
+        assert!(args.providers.iter().all(|a| a.id.to_string() == id));
+        assert!(parse("nope").is_err());
     }
 
     #[test]

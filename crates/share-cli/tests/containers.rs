@@ -1,15 +1,23 @@
-//! The real binary in two containers, each on its own Docker network, so the peers can only
+//! The real binary in three containers, each on its own Docker network, so the peers can only
 //! reach each other through n0's relays or hole punching, like machines on different LANs.
 //!
-//! Needs Docker and internet access: `cargo test -p share-cli --test containers -- --ignored`
+//! Needs Docker and internet access:
+//! `cargo test -p share-cli --test containers -- --ignored --nocapture`
+//!
+//! Every command and its output is logged to stderr and to `target/tmp/containers-<run>.log`.
+//! `RUST_LOG` is passed through to the containers.
 
+use std::cell::RefCell;
+use std::fs::File;
+use std::io::Write;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::pseudo_random;
 use iroh_share_core::analyze::compare;
 use iroh_share_core::chunk::{ChunkerConfig, KIB, Strategy};
+use iroh_share_node::SecretKey;
 use testcontainers::core::{AccessMode, CmdWaitFor, ExecCommand, Mount, WaitFor};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, ContainerRequest, GenericImage, ImageExt};
@@ -21,9 +29,98 @@ const EXEC_TIMEOUT: Duration = Duration::from_secs(120);
 
 type Container = ContainerAsync<GenericImage>;
 
+/// A timestamped record of the run, echoed to stderr and kept in a file.
+struct Transcript {
+    file: File,
+    path: PathBuf,
+    start: Instant,
+    names: RefCell<Vec<(String, &'static str)>>,
+    summary: RefCell<Vec<String>>,
+}
+
+impl Transcript {
+    fn new(run_id: &str) -> Self {
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("containers-{run_id}.log"));
+        let t = Self {
+            file: File::create(&path).unwrap(),
+            path,
+            start: Instant::now(),
+            names: RefCell::default(),
+            summary: RefCell::default(),
+        };
+        t.log(format!("transcript {}", t.path.display()));
+        t
+    }
+
+    fn write(&self, line: &str) {
+        eprintln!("{line}");
+        writeln!(&self.file, "{line}").unwrap();
+    }
+
+    fn log(&self, text: impl AsRef<str>) {
+        let secs = self.start.elapsed().as_secs_f64();
+        self.write(&format!("[{secs:>6.1}s] {}", text.as_ref()));
+    }
+
+    fn step(&self, title: &str) {
+        self.write("");
+        self.log(format!("== {title}"));
+    }
+
+    fn block(&self, label: &str, body: &str) {
+        if body.trim().is_empty() {
+            return;
+        }
+        self.log(format!("{label}:"));
+        for line in body.lines() {
+            self.write(&format!("    {line}"));
+        }
+    }
+
+    fn name_node(&self, id: String, name: &'static str) {
+        self.log(format!("{name} node id {id}"));
+        self.names.borrow_mut().push((id, name));
+    }
+
+    fn name_of(&self, id: &str) -> String {
+        let names = self.names.borrow();
+        names
+            .iter()
+            .find(|(known, _)| known == id)
+            .map_or(id.to_string(), |(_, name)| name.to_string())
+    }
+
+    fn record(&self, who: &str, what: &str, run: &Run, report: &FetchReport) {
+        let mut line = format!(
+            "{who:<8} {what:<22} {:>5.1}s  {:>3} fetched, {:>3} reused",
+            run.elapsed.as_secs_f64(),
+            report.fetched,
+            report.reused
+        );
+        for (id, chunks, via) in &report.served {
+            line += &format!("\n{:42}{chunks:>3} from {} via {via}", "", self.name_of(id));
+        }
+        self.summary.borrow_mut().push(line);
+    }
+
+    fn note(&self, line: String) {
+        self.log(&line);
+        self.summary.borrow_mut().push(line);
+    }
+
+    fn finish(&self) {
+        self.step("summary");
+        for line in self.summary.borrow().iter() {
+            self.write(line);
+        }
+        self.log(format!("transcript saved to {}", self.path.display()));
+    }
+}
+
 /// Common setup: our binary mounted in, a private network, a data dir, and the host user so
 /// everything written to the bind mounts stays removable by the test.
 fn peer(
+    t: &Transcript,
     image: GenericImage,
     root: &Path,
     role: &str,
@@ -32,8 +129,10 @@ fn peer(
     let meta = std::fs::metadata(root).unwrap();
     let data = root.join(format!("{role}-data"));
     std::fs::create_dir(&data).unwrap();
-    image
-        .with_network(format!("iroh-share-{role}-{run_id}"))
+    let network = format!("iroh-share-{role}-{run_id}");
+    t.log(format!("{role}: debian:bookworm-slim on network {network}"));
+    let request = image
+        .with_network(network)
         .with_user(format!("{}:{}", meta.uid(), meta.gid()))
         .with_env_var("IROH_SHARE_DATA_DIR", "/data")
         .with_mount(
@@ -44,6 +143,11 @@ fn peer(
             .with_access_mode(AccessMode::ReadOnly),
         )
         .with_mount(Mount::bind_mount(path_str(&data), "/data"))
+        .with_host_config_modifier(|hc| hc.init = Some(true));
+    match std::env::var("RUST_LOG") {
+        Ok(filter) => request.with_env_var("RUST_LOG", filter),
+        Err(_) => request,
+    }
 }
 
 fn image() -> GenericImage {
@@ -58,43 +162,59 @@ struct Run {
     code: Option<i64>,
     stdout: String,
     stderr: String,
+    elapsed: Duration,
 }
 
 impl Run {
-    fn ok(self, context: &str) -> String {
+    fn ok(&self, t: &Transcript) -> &str {
         assert_eq!(
             self.code,
             Some(0),
-            "{context}\nstdout:\n{}\nstderr:\n{}",
-            self.stdout,
-            self.stderr
+            "command failed; full output in {}",
+            t.path.display()
         );
-        self.stdout
+        &self.stdout
     }
 }
 
-async fn iroh_share(container: &Container, args: &[&str]) -> Run {
-    let cmd = ExecCommand::new(std::iter::once("iroh-share").chain(args.iter().copied()))
-        .with_cmd_ready_condition(CmdWaitFor::exit());
-    let mut result = tokio::time::timeout(EXEC_TIMEOUT, container.exec(cmd))
+async fn iroh_share(t: &Transcript, container: &Container, who: &str, args: &[&str]) -> Run {
+    let cmd: Vec<&str> = std::iter::once("iroh-share")
+        .chain(args.iter().copied())
+        .collect();
+    exec(t, container, who, &cmd).await
+}
+
+async fn exec(t: &Transcript, container: &Container, who: &str, cmd: &[&str]) -> Run {
+    t.log(format!("{who}$ {}", cmd.join(" ")));
+    let started = Instant::now();
+    let exec = ExecCommand::new(cmd.iter().copied()).with_cmd_ready_condition(CmdWaitFor::exit());
+    let mut result = tokio::time::timeout(EXEC_TIMEOUT, container.exec(exec))
         .await
-        .unwrap_or_else(|_| panic!("iroh-share {args:?} timed out"))
+        .unwrap_or_else(|_| panic!("{cmd:?} timed out"))
         .unwrap();
-    Run {
+    let run = Run {
         code: result.exit_code().await.unwrap(),
         stdout: String::from_utf8_lossy(&result.stdout_to_vec().await.unwrap()).into_owned(),
         stderr: String::from_utf8_lossy(&result.stderr_to_vec().await.unwrap()).into_owned(),
-    }
+        elapsed: started.elapsed(),
+    };
+    t.log(format!(
+        "{who}: exit {:?} after {:.1}s",
+        run.code,
+        run.elapsed.as_secs_f64()
+    ));
+    t.block("stdout", &run.stdout);
+    t.block("stderr", &run.stderr);
+    run
 }
 
-async fn logs(container: &Container) -> String {
+async fn log_container(t: &Transcript, container: &Container, who: &str) -> String {
     let stdout = container.stdout_to_vec().await.unwrap_or_default();
     let stderr = container.stderr_to_vec().await.unwrap_or_default();
-    format!(
-        "provider stdout:\n{}\nprovider stderr:\n{}",
-        String::from_utf8_lossy(&stdout),
-        String::from_utf8_lossy(&stderr)
-    )
+    let stdout = String::from_utf8_lossy(&stdout).into_owned();
+    t.block(&format!("{who} stdout"), &stdout);
+    t.block(&format!("{who} stderr"), &String::from_utf8_lossy(&stderr));
+    stdout
 }
 
 /// `serve` prints `<tag> (<file>)  <ticket>` per version.
@@ -106,19 +226,52 @@ fn ticket_for<'a>(serve_stdout: &'a str, tag: &str) -> &'a str {
         .unwrap_or_else(|| panic!("no ticket for {tag} in:\n{serve_stdout}"))
 }
 
-/// `(fetched, reused)` from fetch's `chunks  N total: X fetched (..), Y reused (..)` line.
-fn chunk_counts(fetch_stdout: &str) -> (u64, u64) {
-    let words: Vec<&str> = fetch_stdout
+struct FetchReport {
+    fetched: u64,
+    reused: u64,
+    /// `(provider, chunks, via)` per `from` line.
+    served: Vec<(String, u64, String)>,
+}
+
+/// Parses fetch's `chunks  N total: X fetched (..), Y reused (..)` and
+/// `from    <id>  N chunks (..)  via <paths>` lines.
+fn parse_fetch(stdout: &str) -> FetchReport {
+    let words: Vec<&str> = stdout
         .lines()
         .find(|l| l.starts_with("chunks"))
-        .unwrap_or_else(|| panic!("no chunks line in:\n{fetch_stdout}"))
+        .unwrap_or_else(|| panic!("no chunks line in:\n{stdout}"))
         .split_whitespace()
         .collect();
     let before = |label: &str| -> u64 {
         let i = words.iter().position(|w| *w == label).unwrap();
         words[i - 1].parse().unwrap()
     };
-    (before("fetched"), before("reused"))
+    let served = stdout
+        .lines()
+        .filter_map(|l| l.strip_prefix("from"))
+        .map(|l| {
+            let words: Vec<&str> = l.split_whitespace().collect();
+            let via = l.split_once(" via ").map_or("", |(_, v)| v);
+            (
+                words[0].to_string(),
+                words[1].parse().unwrap(),
+                via.to_string(),
+            )
+        })
+        .collect();
+    FetchReport {
+        fetched: before("fetched"),
+        reused: before("reused"),
+        served,
+    }
+}
+
+fn node_id(data_dir: &Path) -> String {
+    let key: [u8; 32] = std::fs::read(data_dir.join("secret.key"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    SecretKey::from_bytes(&key).public().to_string()
 }
 
 #[tokio::test]
@@ -134,7 +287,14 @@ async fn fetch_between_containers_on_separate_networks() {
             .unwrap()
             .as_nanos()
     );
+    let t = Transcript::new(&run_id);
+    t.log(format!("binary {}", env!("CARGO_BIN_EXE_iroh-share")));
+    t.log(format!(
+        "RUST_LOG in containers: {}",
+        std::env::var("RUST_LOG").unwrap_or_else(|_| "(unset)".into())
+    ));
 
+    t.step("test data");
     let v1 = pseudo_random(1, 4 << 20);
     let mut v2 = v1.clone();
     v2.drain(3_000_000..3_050_000);
@@ -144,8 +304,26 @@ async fn fetch_between_containers_on_separate_networks() {
         std::fs::write(root.join("in").join(tag).join("game.pak"), data).unwrap();
         std::fs::create_dir_all(root.join("out").join(tag)).unwrap();
     }
+    let overlap = compare(
+        &v1[..],
+        &v2[..],
+        Strategy::Cdc(ChunkerConfig::with_avg(16 * KIB)),
+    )
+    .unwrap();
+    let predicted = overlap.missing_distinct_chunks;
+    t.log(format!(
+        "v1 {} bytes; v2 {} bytes (5000 inserted at 1.5 MB, 50 000 removed at 3 MB)",
+        v1.len(),
+        v2.len()
+    ));
+    t.log(format!(
+        "analyze predicts v2 needs {predicted} new chunks ({} bytes) given v1",
+        overlap.bytes_needed
+    ));
 
+    t.step("provider: add v1 and v2, then serve");
     let provider = peer(
+        &t,
         image().with_wait_for(WaitFor::message_on_stderr(SERVING)),
         root,
         "provider",
@@ -165,42 +343,107 @@ async fn fetch_between_containers_on_separate_networks() {
     .start()
     .await
     .unwrap();
+    t.log("provider is serving");
+    let served = log_container(&t, &provider, "provider").await;
+    t.name_node(node_id(&root.join("provider-data")), "provider");
+    let (t1, t2) = (ticket_for(&served, "v1"), ticket_for(&served, "v2"));
 
-    let fetcher = peer(image(), root, "fetcher", &run_id)
+    t.step("fetcher: fetch v1 (empty store)");
+    let fetcher = peer(&t, image(), root, "fetcher", &run_id)
         .with_mount(Mount::bind_mount(path_str(&root.join("out")), "/out"))
         .with_cmd(["sleep", "infinity"])
         .start()
         .await
         .unwrap();
-
-    let served = String::from_utf8(provider.stdout_to_vec().await.unwrap()).unwrap();
-    let (t1, t2) = (ticket_for(&served, "v1"), ticket_for(&served, "v2"));
-
-    let out = iroh_share(&fetcher, &["fetch", t1, "/out/v1/"])
-        .await
-        .ok(&logs(&provider).await);
-    assert_eq!(chunk_counts(&out).1, 0, "{out}");
+    let run = iroh_share(&t, &fetcher, "fetcher", &["fetch", t1, "/out/v1/"]).await;
+    let report = parse_fetch(run.ok(&t));
+    t.name_node(node_id(&root.join("fetcher-data")), "fetcher");
+    t.record("fetcher", "v1", &run, &report);
+    assert_eq!(report.reused, 0);
     assert!(std::fs::read(root.join("out/v1/game.pak")).unwrap() == v1);
 
-    let out = iroh_share(&fetcher, &["fetch", t2, "/out/v2/"])
-        .await
-        .ok(&logs(&provider).await);
-    let predicted = compare(
-        &v1[..],
-        &v2[..],
-        Strategy::Cdc(ChunkerConfig::with_avg(16 * KIB)),
-    )
-    .unwrap()
-    .missing_distinct_chunks;
-    let (fetched, reused) = chunk_counts(&out);
-    assert_eq!(fetched, predicted, "{out}");
-    assert!(reused > 0, "{out}");
+    t.step("fetcher: fetch v2 (has v1)");
+    let run = iroh_share(&t, &fetcher, "fetcher", &["fetch", t2, "/out/v2/"]).await;
+    let report = parse_fetch(run.ok(&t));
+    t.record("fetcher", "v2", &run, &report);
+    assert_eq!(report.fetched, predicted);
+    assert!(report.reused > 0);
     assert!(std::fs::read(root.join("out/v2/game.pak")).unwrap() == v2);
 
-    // A complete local version needs no provider.
-    provider.stop().await.unwrap();
-    let out = iroh_share(&fetcher, &["fetch", t2, "/out/v2/", "--force"])
+    t.step("fetcher: serve; joiner: fetch v2 from provider and fetcher");
+    let serving = ExecCommand::new([
+        "sh",
+        "-c",
+        "echo $$ > /tmp/serve.pid && exec iroh-share serve",
+    ])
+    .with_cmd_ready_condition(CmdWaitFor::message_on_stderr(SERVING));
+    let mut serving = tokio::time::timeout(EXEC_TIMEOUT, fetcher.exec(serving))
         .await
-        .ok("re-fetch with the provider stopped");
-    assert_eq!(chunk_counts(&out).0, 0, "{out}");
+        .expect("fetcher serve timed out")
+        .unwrap();
+    t.log("fetcher is serving");
+    let fetcher_id = node_id(&root.join("fetcher-data"));
+    let joiner = peer(&t, image(), root, "joiner", &run_id)
+        .with_mount(Mount::bind_mount(path_str(&root.join("out")), "/out"))
+        .with_cmd(["sleep", "infinity"])
+        .start()
+        .await
+        .unwrap();
+    std::fs::create_dir(root.join("out/v3")).unwrap();
+    let args = ["fetch", t2, "/out/v3/", "--from", &fetcher_id];
+    let run = iroh_share(&t, &joiner, "joiner", &args).await;
+    let report = parse_fetch(run.ok(&t));
+    t.name_node(node_id(&root.join("joiner-data")), "joiner");
+    t.record("joiner", "v2 (two providers)", &run, &report);
+    assert_eq!(report.served.len(), 2);
+    assert!(report.served.iter().any(|(id, ..)| *id == fetcher_id));
+    assert_eq!(
+        report.fetched,
+        report.served.iter().map(|(_, n, _)| n).sum::<u64>()
+    );
+    assert!(std::fs::read(root.join("out/v3/game.pak")).unwrap() == v2);
+
+    t.step("stop providers; joiner: fetch v2 again");
+    t.log("provider: docker stop");
+    let started = Instant::now();
+    provider.stop().await.expect("stopping provider");
+    let provider_err = provider.stderr_to_vec().await.unwrap_or_default();
+    let provider_err = String::from_utf8_lossy(&provider_err);
+    t.block("provider stderr", &provider_err);
+    t.note(format!(
+        "provider stopped by docker stop in {:.1}s",
+        started.elapsed().as_secs_f64()
+    ));
+    assert!(
+        provider_err.contains("stopping"),
+        "provider ignored SIGTERM"
+    );
+
+    let started = Instant::now();
+    let kill = ["sh", "-c", "kill -TERM \"$(cat /tmp/serve.pid)\""];
+    exec(&t, &fetcher, "fetcher", &kill).await.ok(&t);
+    let tail = Duration::from_secs(30);
+    let out = tokio::time::timeout(tail, serving.stdout_to_vec()).await;
+    let err = tokio::time::timeout(tail, serving.stderr_to_vec()).await;
+    let code = serving.exit_code().await.ok().flatten();
+    let err =
+        String::from_utf8_lossy(&err.ok().and_then(Result::ok).unwrap_or_default()).into_owned();
+    t.block(
+        "fetcher serve stdout",
+        &String::from_utf8_lossy(&out.ok().and_then(Result::ok).unwrap_or_default()),
+    );
+    t.block("fetcher serve stderr", &err);
+    t.note(format!(
+        "fetcher serve stopped by SIGTERM in {:.1}s, exit {code:?}",
+        started.elapsed().as_secs_f64()
+    ));
+    assert_eq!(code, Some(0));
+    assert!(err.contains("stopping"));
+
+    let run = iroh_share(&t, &joiner, "joiner", &["fetch", t2, "/out/v3/", "--force"]).await;
+    let report = parse_fetch(run.ok(&t));
+    t.record("joiner", "v2 (providers stopped)", &run, &report);
+    assert_eq!(report.fetched, 0);
+
+    t.finish();
 }

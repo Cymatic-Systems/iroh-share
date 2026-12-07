@@ -5,11 +5,12 @@ pub mod node;
 pub mod publish;
 pub mod store;
 
-pub use iroh_blobs::Hash;
+pub use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey, TransportAddr};
 pub use iroh_blobs::api::Store;
 pub use iroh_blobs::store::fs::FsStore;
 pub use iroh_blobs::store::mem::MemStore;
 pub use iroh_blobs::ticket::BlobTicket;
+pub use iroh_blobs::{BlobFormat, Hash};
 use iroh_share_core::chunk::ConfigError;
 use iroh_share_core::manifest::ManifestError;
 
@@ -41,10 +42,10 @@ pub enum Error {
     InvalidKey(std::path::PathBuf),
     #[error("binding endpoint: {0}")]
     Bind(#[from] iroh::endpoint::BindError),
-    #[error("connecting to provider: {0}")]
-    Connect(#[from] iroh::endpoint::ConnectError),
     #[error("download: {0}")]
-    Get(#[from] iroh_blobs::get::GetError),
+    Download(String),
+    #[error("{0} chunks could not be downloaded from any provider; fetch again to resume")]
+    Incomplete(u64),
 }
 
 impl From<irpc::Error> for Error {

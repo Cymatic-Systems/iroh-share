@@ -32,17 +32,23 @@ cargo run -p share-cli -- add game.pak --tag v1
 cargo run -p share-cli -- list
 cargo run -p share-cli -- export v1 out/        # tag or root hash; --force to overwrite
 
-# Between peers: the provider prints a ticket and serves until Ctrl-C
+# Between peers: the provider prints a ticket and serves until Ctrl-C or SIGTERM
 cargo run -p share-cli -- share game.pak --tag v2
 cargo run -p share-cli -- serve                 # or serve every stored version
 # On the other machine: fetch only the missing chunks, then write the file
 cargo run -p share-cli -- fetch <TICKET> out/
+# Spread the download over more providers (node IDs or their tickets); --serve keeps providing
+cargo run -p share-cli -- fetch <TICKET> out/ --from <NODE_ID> --from <TICKET2> --serve
 ```
 
 Peers find each other through n0's public relays and address lookup, keyed by a node ID that is
 stable per data directory (`secret.key`). Anyone holding a ticket, or the node ID and a hash, can
 download from a serving node; access control is planned for later. Only one process can use a
 data directory at a time, so stop `serve` before running `add` against the same store.
+
+Each missing chunk is requested from the providers in a random order, falling back to the next
+when one fails. Chunks received before an interrupted fetch stay in the store, so running the
+same `fetch` again only requests the rest.
 
 Measurements so far are in [docs/results.md](docs/results.md).
 
@@ -56,6 +62,8 @@ or `RUST_LOG`.
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-# Peer transfer between two containers via n0's public relays (needs Docker + internet)
-cargo test -p share-cli --test containers -- --ignored
+# Peer transfer between three containers via n0's public relays (needs Docker + internet).
+# Logs every command and its output, ending with a summary; also saved to target/tmp/containers-*.log.
+# RUST_LOG (e.g. RUST_LOG=iroh_share=debug,iroh=info) is passed through to the containers.
+cargo test -p share-cli --test containers -- --ignored --nocapture
 ```

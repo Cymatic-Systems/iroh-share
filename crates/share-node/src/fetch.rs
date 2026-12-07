@@ -1,17 +1,74 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
-use iroh::Endpoint;
-use iroh::endpoint::Connection;
+use iroh::address_lookup::MemoryLookup;
+use iroh::endpoint::TransportAddrUsage;
+use iroh::{Endpoint, EndpointAddr, EndpointId, TransportAddr};
+use iroh_blobs::api::downloader::{
+    DownloadProgress, DownloadProgressItem, DownloadRequest, Downloader, Shuffled, SplitStrategy,
+};
 use iroh_blobs::hashseq::HashSeq;
 use iroh_blobs::protocol::{ChunkRanges, GetRequest};
 use iroh_blobs::ticket::BlobTicket;
+use iroh_blobs::util::connection_pool;
 use iroh_blobs::{BlobFormat, HashAndFormat};
 use iroh_share_core::manifest::ManifestMeta;
+use n0_future::{BufferedStreamExt, StreamExt};
 use tokio::io::AsyncWriteExt;
 
 use crate::store::load_manifest;
 use crate::{Error, Hash, Result, Store};
+
+/// Connecting through a relay can take a few seconds; the pool's default is 1s.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const PARALLEL_CHUNKS: usize = 32;
+
+/// A version and the nodes that may provide it.
+#[derive(Debug, Clone)]
+pub struct Source {
+    root: Hash,
+    providers: Vec<EndpointAddr>,
+}
+
+impl Source {
+    pub fn from_ticket(ticket: &BlobTicket) -> Result<Self> {
+        if ticket.format() != BlobFormat::HashSeq {
+            return Err(Error::NotAVersion(ticket.hash()));
+        }
+        Ok(Self {
+            root: ticket.hash(),
+            providers: vec![ticket.addr().clone()],
+        })
+    }
+
+    /// Adds a provider. Without addresses it is found through the endpoint's address lookup.
+    pub fn with_provider(mut self, addr: impl Into<EndpointAddr>) -> Self {
+        self.providers.push(addr.into());
+        self
+    }
+
+    pub fn root(&self) -> Hash {
+        self.root
+    }
+
+    fn provider_ids(&self) -> Vec<EndpointId> {
+        let mut seen = HashSet::new();
+        self.providers
+            .iter()
+            .map(|a| a.id)
+            .filter(|id| seen.insert(*id))
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FetchProgress {
+    /// The manifest is in; this many distinct chunks and bytes are missing.
+    Started { chunks: u64, bytes: u64 },
+    /// Bytes of missing chunks received so far.
+    Received(u64),
+}
 
 #[derive(Debug, Clone)]
 pub struct Fetched {
@@ -21,38 +78,59 @@ pub struct Fetched {
     /// Distinct chunks that were already in the local store.
     pub reused_chunks: u64,
     pub reused_bytes: u64,
-    /// Distinct chunks that had to come from the provider.
+    /// Distinct chunks that had to come from providers.
     pub fetched_chunks: u64,
     pub fetched_bytes: u64,
-    /// Payload bytes received, including the root and manifest blobs.
-    pub received_bytes: u64,
+    /// Which providers supplied the fetched chunks.
+    pub served: Vec<Served>,
 }
 
-/// Downloads the version named by `ticket` into `store`, requesting only the chunks it lacks,
-/// and points `tag` (default: the manifest's file name) at it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Served {
+    pub provider: EndpointId,
+    pub chunks: u64,
+    pub bytes: u64,
+    /// The relay or direct addresses in use when the download finished.
+    pub paths: Vec<TransportAddr>,
+}
+
+/// Downloads the version described by `source` into `store`, requesting only the chunks it
+/// lacks, spread across the providers, and points `tag` (default: the manifest's file name)
+/// at it. Chunks received before a failure stay in the store, so fetching again resumes.
 pub async fn fetch(
     store: &Store,
     endpoint: &Endpoint,
-    ticket: &BlobTicket,
+    source: &Source,
     tag: Option<&str>,
+    mut on_progress: impl FnMut(FetchProgress),
 ) -> Result<Fetched> {
-    let root = ticket.hash();
-    if ticket.format() != BlobFormat::HashSeq {
-        return Err(Error::NotAVersion(root));
-    }
+    let root = source.root;
     let content = HashAndFormat::hash_seq(root);
     // Protects partial downloads until the named tag is set.
     let _guard = store.tags().temp_tag(content).await?;
 
-    let mut conn = None;
-    let mut received_bytes = 0;
+    endpoint
+        .address_lookup()
+        .map_err(std::io::Error::other)?
+        .add(MemoryLookup::from_endpoint_info(source.providers.clone()));
+    let mut pool = connection_pool::Options::default();
+    pool.connect_timeout = CONNECT_TIMEOUT;
+    let downloader = Downloader::builder(store, endpoint)
+        .pool_options(pool)
+        .build();
+    let providers = source.provider_ids();
+
     // Root and manifest first, so an unsupported or malformed version fails before any chunks
     // are downloaded and the reuse figures reflect the store as it was.
     let head = GetRequest::builder()
         .root(ChunkRanges::all())
         .child(0, ChunkRanges::all())
         .build(root);
-    received_bytes += get_missing(store, endpoint, ticket, &mut conn, head).await?;
+    // Already-local data is never requested, so a complete version needs no provider.
+    downloader
+        .download(head, providers.clone())
+        .await
+        .map_err(|e| Error::Download(e.to_string()))?;
     let (seq, meta) = load_manifest(store, root).await?;
 
     let mut fetched = Fetched {
@@ -63,52 +141,103 @@ pub async fn fetch(
         reused_bytes: 0,
         fetched_chunks: 0,
         fetched_bytes: 0,
-        received_bytes: 0,
+        served: Vec::new(),
     };
-    count_reuse(store, &seq, &mut fetched).await?;
-
-    received_bytes += get_missing(store, endpoint, ticket, &mut conn, content.into()).await?;
-    if let Some(conn) = conn {
-        conn.close(0u32.into(), b"done");
+    let missing = count_reuse(store, &seq, &mut fetched).await?;
+    on_progress(FetchProgress::Started {
+        chunks: fetched.fetched_chunks,
+        bytes: fetched.fetched_bytes,
+    });
+    if !missing.is_empty() {
+        fetched.served =
+            download_chunks(&downloader, &missing, providers, &mut on_progress).await?;
+        for s in &mut fetched.served {
+            s.paths = active_paths(endpoint, s.provider).await;
+        }
+        let mut still_missing = 0;
+        for hash in missing.keys() {
+            if !store.has(*hash).await? {
+                still_missing += 1;
+            }
+        }
+        if still_missing > 0 {
+            return Err(Error::Incomplete(still_missing));
+        }
     }
-    fetched.received_bytes = received_bytes;
     store.tags().set(&fetched.tag, content).await?;
     Ok(fetched)
 }
 
-/// Requests whatever part of `request` is not stored locally, connecting on first need.
-async fn get_missing(
-    store: &Store,
-    endpoint: &Endpoint,
-    ticket: &BlobTicket,
-    conn: &mut Option<Connection>,
-    request: GetRequest,
-) -> Result<u64> {
-    let local = store
-        .remote()
-        .local_for_request(request)
-        .await
-        .map_err(std::io::Error::other)?;
-    if local.is_complete() {
-        return Ok(0);
+/// Fetches `missing` (hash to length), each chunk tried against the providers in a random
+/// order, and tallies who served what. Chunks no provider could supply are left missing.
+async fn download_chunks(
+    downloader: &Downloader,
+    missing: &HashMap<Hash, u32>,
+    providers: Vec<EndpointId>,
+    on_progress: &mut impl FnMut(FetchProgress),
+) -> Result<Vec<Served>> {
+    let mut results = n0_future::stream::iter(missing.iter())
+        .map(|(&hash, &len)| {
+            let request =
+                DownloadRequest::new(hash, Shuffled::new(providers.clone()), SplitStrategy::None);
+            let download = downloader.download_with_opts(request);
+            async move { (len, download_chunk(download, hash).await) }
+        })
+        .buffered_unordered(PARALLEL_CHUNKS);
+    let mut served = BTreeMap::<EndpointId, Served>::new();
+    let mut received = 0;
+    while let Some((len, provider)) = results.next().await {
+        let Some(provider) = provider? else { continue };
+        let s = served.entry(provider).or_insert(Served {
+            provider,
+            chunks: 0,
+            bytes: 0,
+            paths: Vec::new(),
+        });
+        s.chunks += 1;
+        s.bytes += u64::from(len);
+        received += u64::from(len);
+        on_progress(FetchProgress::Received(received));
     }
-    let conn = match conn {
-        Some(c) => c,
-        None => conn.insert(
-            endpoint
-                .connect(ticket.addr().clone(), iroh_blobs::ALPN)
-                .await?,
-        ),
-    };
-    let stats = store
-        .remote()
-        .execute_get(conn.clone(), local.missing())
-        .await?;
-    Ok(stats.payload_bytes_read)
+    Ok(served.into_values().collect())
 }
 
-async fn count_reuse(store: &Store, seq: &HashSeq, fetched: &mut Fetched) -> Result<()> {
+async fn active_paths(endpoint: &Endpoint, id: EndpointId) -> Vec<TransportAddr> {
+    let Some(info) = endpoint.remote_info(id).await else {
+        return Vec::new();
+    };
+    info.into_addrs()
+        .filter(|a| matches!(a.usage(), TransportAddrUsage::Active))
+        .map(Into::into)
+        .collect()
+}
+
+/// The provider that supplied the chunk, if one did.
+async fn download_chunk(download: DownloadProgress, hash: Hash) -> Result<Option<EndpointId>> {
+    let mut events = download.stream().await?;
+    let mut provider = None;
+    let mut complete = false;
+    while let Some(event) = events.next().await {
+        match event {
+            DownloadProgressItem::TryProvider { id, .. } => provider = Some(id),
+            DownloadProgressItem::PartComplete { .. } => complete = true,
+            DownloadProgressItem::Error(e) => {
+                tracing::debug!("chunk {hash}: {e}");
+            }
+            _ => {}
+        }
+    }
+    Ok(provider.filter(|_| complete))
+}
+
+/// Tallies reused and missing distinct chunks, returning the missing ones with their lengths.
+async fn count_reuse(
+    store: &Store,
+    seq: &HashSeq,
+    fetched: &mut Fetched,
+) -> Result<HashMap<Hash, u32>> {
     let mut seen = HashSet::new();
+    let mut missing = HashMap::new();
     for (hash, &len) in seq.iter().skip(1).zip(&fetched.meta.chunk_lens) {
         if !seen.insert(hash) {
             continue;
@@ -119,9 +248,10 @@ async fn count_reuse(store: &Store, seq: &HashSeq, fetched: &mut Fetched) -> Res
         } else {
             fetched.fetched_chunks += 1;
             fetched.fetched_bytes += u64::from(len);
+            missing.insert(hash, len);
         }
     }
-    Ok(())
+    Ok(missing)
 }
 
 /// Reassembles a version into `out`. The file only appears once its length and whole-file
