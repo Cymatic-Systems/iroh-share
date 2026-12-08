@@ -7,7 +7,9 @@ use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, SecretKey};
 use iroh_blobs::ticket::BlobTicket;
 use iroh_blobs::{BlobFormat, BlobsProtocol};
+use iroh_gossip::Gossip;
 
+use crate::channel::{CHANNEL_ALPN, Channels, PullProtocol};
 use crate::{Error, Hash, Result, Store};
 
 const KEY_FILE: &str = "secret.key";
@@ -54,22 +56,38 @@ pub async fn bind_endpoint(secret_key: SecretKey) -> Result<Endpoint> {
         .await?)
 }
 
-/// Serves every blob in `store` over the iroh-blobs protocol.
+/// Serves every blob in `store` over the iroh-blobs protocol, takes part in channel gossip,
+/// and answers pulls for the announcements in `channels`.
 #[derive(Debug, Clone)]
 pub struct Node {
     router: Router,
     store: Store,
+    gossip: Gossip,
+    channels: Channels,
 }
 
 impl Node {
-    pub fn spawn(endpoint: Endpoint, store: &Store) -> Self {
+    pub fn spawn(endpoint: Endpoint, store: &Store, channels: Channels) -> Self {
+        let gossip = Gossip::builder().spawn(endpoint.clone());
         let router = Router::builder(endpoint)
             .accept(iroh_blobs::ALPN, Provider(BlobsProtocol::new(store, None)))
+            .accept(iroh_gossip::ALPN, gossip.clone())
+            .accept(CHANNEL_ALPN, PullProtocol(channels.clone()))
             .spawn();
         Self {
             router,
             store: store.clone(),
+            gossip,
+            channels,
         }
+    }
+
+    pub fn gossip(&self) -> &Gossip {
+        &self.gossip
+    }
+
+    pub fn channels(&self) -> &Channels {
+        &self.channels
     }
 
     pub fn endpoint(&self) -> &Endpoint {

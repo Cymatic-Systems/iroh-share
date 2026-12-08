@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use iroh_share_node::Store;
+use iroh_share_node::channel::Channels;
 use iroh_share_node::node::{Node, bind_endpoint, load_or_create_secret_key};
 use iroh_share_node::store::list_versions;
 
@@ -35,6 +36,15 @@ pub async fn serve(data_dir: &Path) -> Result<()> {
         for v in versions {
             println!("{} ({})  {}", v.tag, v.meta.name, node.ticket(v.root));
         }
+        for channel in node.channels().names() {
+            if let Some(latest) = node.channels().latest(&channel) {
+                println!(
+                    "channel {channel} #{} ({})",
+                    latest.seq(),
+                    latest.announcement.name
+                );
+            }
+        }
         serve_until_stopped(node).await
     })
     .await
@@ -42,7 +52,8 @@ pub async fn serve(data_dir: &Path) -> Result<()> {
 
 pub(super) async fn start(data_dir: &Path, store: &Store) -> Result<Node> {
     let key = load_or_create_secret_key(data_dir).context("loading the node key")?;
-    let node = Node::spawn(bind_endpoint(key).await?, store);
+    let channels = Channels::open(data_dir).context("opening channel logs")?;
+    let node = Node::spawn(bind_endpoint(key).await?, store, channels);
     if !node.wait_online(ONLINE_TIMEOUT).await {
         tracing::warn!("no relay connection yet; tickets only carry direct addresses");
     }
@@ -58,7 +69,7 @@ pub(super) async fn serve_until_stopped(node: Node) -> Result<()> {
 }
 
 /// Ctrl-C, or SIGTERM from a service manager or `docker stop`.
-async fn shutdown_signal() -> std::io::Result<()> {
+pub(super) async fn shutdown_signal() -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};

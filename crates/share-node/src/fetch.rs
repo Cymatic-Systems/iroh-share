@@ -42,6 +42,10 @@ impl Source {
         })
     }
 
+    pub fn new(root: Hash, providers: Vec<EndpointAddr>) -> Self {
+        Self { root, providers }
+    }
+
     /// Adds a provider. Without addresses it is found through the endpoint's address lookup.
     pub fn with_provider(mut self, addr: impl Into<EndpointAddr>) -> Self {
         self.providers.push(addr.into());

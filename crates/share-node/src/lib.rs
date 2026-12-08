@@ -1,5 +1,6 @@
 //! Storage and networking for iroh-share.
 
+pub mod channel;
 pub mod fetch;
 pub mod node;
 pub mod publish;
@@ -46,6 +47,10 @@ pub enum Error {
     Download(String),
     #[error("{0} chunks could not be downloaded from any provider; fetch again to resume")]
     Incomplete(u64),
+    #[error("channel: {0}")]
+    Channel(String),
+    #[error(transparent)]
+    ChannelMessage(#[from] iroh_share_core::channel::ChannelError),
 }
 
 impl From<irpc::Error> for Error {

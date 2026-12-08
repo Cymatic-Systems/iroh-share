@@ -4,7 +4,9 @@ pub mod export;
 pub mod fetch;
 pub mod info;
 pub mod list;
+pub mod publish;
 pub mod serve;
+pub mod subscribe;
 
 use std::future::Future;
 use std::path::Path;

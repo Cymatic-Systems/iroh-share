@@ -14,7 +14,7 @@ Peers fetch only the chunks they don't already have, verified as they stream.
 | Crate | Purpose |
 |---|---|
 | `crates/share-core` (`iroh_share_core`) | Chunking, manifest format, dedup analysis. No networking. |
-| `crates/share-node` (`iroh_share_node`) | iroh endpoint, blob store, publish/fetch. |
+| `crates/share-node` (`iroh_share_node`) | iroh endpoint, blob store, publish/fetch, channels. |
 | `crates/share-cli` (`iroh-share` binary) | Command-line interface. |
 
 ## Quickstart
@@ -39,6 +39,12 @@ cargo run -p share-cli -- serve                 # or serve every stored version
 cargo run -p share-cli -- fetch <TICKET> out/
 # Spread the download over more providers (node IDs or their tickets); --serve keeps providing
 cargo run -p share-cli -- fetch <TICKET> out/ --from <NODE_ID> --from <TICKET2> --serve
+
+# Channels: announce each new version of a file; --watch re-publishes when it changes
+cargo run -p share-cli -- publish svc-a/release game.pak --watch
+# Subscribers follow the channel ticket it prints, writing each version to out/game.pak
+cargo run -p share-cli -- subscribe <CHANNEL_TICKET> --out-dir out/ \
+    --exec 'echo "got #$IROH_SHARE_SEQ at $IROH_SHARE_FILE"'
 ```
 
 Peers find each other through n0's public relays and address lookup, keyed by a node ID that is
@@ -49,6 +55,18 @@ data directory at a time, so stop `serve` before running `add` against the same 
 Each missing chunk is requested from the providers in a random order, falling back to the next
 when one fails. Chunks received before an interrupted fetch stay in the store, so running the
 same `fetch` again only requests the rest.
+
+A channel is a name plus the publishers allowed to announce on it, both carried in the channel
+ticket. The publisher signs each announcement (channel, sequence number, root hash) and pushes it
+over iroh-gossip; subscribers ignore anything not signed by a listed publisher. A subscriber that
+joins late, or misses a message, catches up by asking peers for the channel's recent history
+(every 30 s by default, `--pull-interval`) and skips straight to the newest version. After
+fetching, subscribers announce that they hold the version. Every peer, the publisher included,
+remembers these and passes them on with the history, so later subscribers, even ones that join
+after the announcement, fetch from them as well as from the publisher. The `--exec` hook runs
+through `sh -c` with `IROH_SHARE_CHANNEL`, `IROH_SHARE_SEQ`, `IROH_SHARE_ROOT` and
+`IROH_SHARE_FILE` set. Channel history is kept under `channels/` in the data directory, so a
+restarted publisher continues the sequence.
 
 Measurements so far are in [docs/results.md](docs/results.md).
 
@@ -62,8 +80,9 @@ or `RUST_LOG`.
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-# Peer transfer between three containers via n0's public relays (needs Docker + internet).
+# Peer transfer and channels between containers via n0's public relays (needs Docker + internet).
 # Logs every command and its output, ending with a summary; also saved to target/tmp/containers-*.log.
 # RUST_LOG (e.g. RUST_LOG=iroh_share=debug,iroh=info) is passed through to the containers.
 cargo test -p share-cli --test containers -- --ignored --nocapture
+# Just one of them: ... --test containers channel -- --ignored --nocapture
 ```
