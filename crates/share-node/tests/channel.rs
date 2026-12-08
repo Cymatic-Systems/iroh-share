@@ -1,5 +1,6 @@
 //! Channels between nodes on loopback, no relay or address lookup.
 
+use std::io::Cursor;
 use std::path::Path;
 use std::time::Duration;
 
@@ -165,7 +166,7 @@ async fn subscribers_converge_on_each_version_by_push() {
 
     let second = publish(&p, &publisher, dir.path(), &v2).await;
     assert_eq!(second.seq(), 2);
-    let predicted = compare(&v1[..], &v2[..], CDC_4K).unwrap();
+    let predicted = compare(Cursor::new(&v1), Cursor::new(&v2), CDC_4K).unwrap();
     for (peer, sub) in &mut subs {
         let (got, fetched) = peer.follow(sub).await;
         assert_eq!(got, second);

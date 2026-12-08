@@ -100,8 +100,8 @@ Concretely:
    rescued by chunking.
 3. **If the packer's metadata can't be made stable**, container-aware chunking (plan Section 6)
    is the fix. Cut chunks at entry and header boundaries so changed metadata only invalidates a
-   small header chunk. The plan describes it for zip, but it applies to any per-entry archive
-   format whose layout we can parse.
+   small header chunk. It's implemented for zip (`--zip`, results below), and the same idea
+   applies to any per-entry archive format whose layout we can parse.
 4. **Chunk size:** 1 KiB beat 16 KiB on both archives, but needs about 4× the chunks of 4 KiB.
    Keep 16 KiB as the default, and revisit it against real content packs, where individual
    assets are often much larger than class files.
@@ -115,5 +115,71 @@ local store) is needed whatever the outcome, so work continues.
 - [ ] Re-run on two consecutive builds of a real game (content packs and executable) once a
       pipeline exists.
 - [ ] Re-run on two builds of the same commit, to measure build churn on its own.
-- [ ] Decide whether Section 6 (container-aware chunking) moves ahead of Sections 4 and 5, based
-      on those results.
+- [x] Section 6 (zip-aware chunking) is built; see below.
+
+## 2026-12-08: zip-aware chunking (Section 6)
+
+`--zip` (`Strategy::Zip`) forces a chunk boundary at the start of every entry's local header,
+at the start of its data, and at the central directory, then runs CDC inside each span. A
+changed timestamp then only invalidates that entry's small header chunk, and its unchanged
+compressed data is reused. Files that aren't zip archives chunk exactly as with plain CDC.
+
+"Fetch %" counts chunk bytes only, as above. "+ manifest" is the new version's manifest (its
+`HashSeq` of 32-byte hashes plus the meta blob), which every fetch downloads, and "total %"
+includes it. Zip mode makes many more, smaller chunks (about one per header and one per entry),
+so its manifest is much larger.
+
+```sh
+cargo run -p share-cli -- analyze OLD.jar NEW.jar --cdc 16k --cdc 4k --cdc 1k --zip 16k --zip 4k --zip 1k
+```
+
+**spring-core 6.2.0 → 6.2.1** (1144 of 1263 entries have only a new timestamp)
+
+| strategy | chunks | reused | fetch % | + manifest | total % |
+|---|---:|---:|---:|---:|---:|
+| cdc avg 16KiB | 96 | 3 | 97.1% | 3.3 KiB | 97.2% |
+| cdc avg 4KiB | 378 | 45 | 90.9% | 12.6 KiB | 91.6% |
+| cdc avg 1KiB | 1547 | 432 | 75.6% | 51.4 KiB | 78.3% |
+| zip avg 16KiB | 2541 | 1321 | 16.6% | 83.2 KiB | **20.9%** |
+| zip avg 4KiB | 2658 | 1414 | 16.5% | 87.0 KiB | 21.0% |
+| zip avg 1KiB | 3584 | 2215 | 16.5% | 117.7 KiB | 22.6% |
+
+**kotlin-stdlib 2.1.0 → 2.1.10** (stable metadata)
+
+| strategy | chunks | reused | fetch % | + manifest | total % |
+|---|---:|---:|---:|---:|---:|
+| cdc avg 16KiB | 84 | 75 | 7.9% | 2.9 KiB | 8.1% |
+| cdc avg 4KiB | 331 | 309 | 6.3% | 11.1 KiB | **7.0%** |
+| cdc avg 1KiB | 1386 | 1314 | 5.6% | 46.1 KiB | 8.4% |
+| zip avg 16KiB | 2006 | 1996 | 5.2% | 65.7 KiB | 9.2% |
+| zip avg 4KiB | 2126 | 2104 | 5.2% | 69.6 KiB | 9.4% |
+| zip avg 1KiB | 2975 | 2903 | 5.2% | 97.8 KiB | 11.2% |
+
+**guava 33.3.0 → 33.3.1** (2.9 MiB)
+
+| strategy | chunks | reused | fetch % | + manifest | total % |
+|---|---:|---:|---:|---:|---:|
+| cdc avg 16KiB | 150 | 125 | 15.4% | 5.2 KiB | 15.6% |
+| cdc avg 4KiB | 604 | 526 | 12.4% | 20.1 KiB | 13.1% |
+| cdc avg 1KiB | 2441 | 2178 | 10.3% | 81.1 KiB | **13.0%** |
+| zip avg 16KiB | 4128 | 4048 | 9.4% | 135.1 KiB | 13.9% |
+| zip avg 4KiB | 4306 | 4195 | 8.8% | 141.0 KiB | 13.5% |
+| zip avg 1KiB | 5682 | 5421 | 8.6% | 186.6 KiB | 14.8% |
+
+What this shows:
+
+- **When entry metadata changes every build, zip mode is the fix**: spring-core goes from
+  91–97% to 21%. That remainder is the 5.5% of genuinely changed entries plus every header and
+  central-directory record whose timestamp moved; only stable timestamps remove it.
+- **When metadata is already stable, zip mode doesn't pay**: its chunk bytes are the true
+  delta (5.2% for kotlin-stdlib), but the larger manifest costs more than it saves. Plain CDC
+  at 4 KiB is as good or better.
+- **Chunk size barely matters in zip mode**, since most spans are already smaller than the
+  minimum chunk; 16 KiB keeps the manifest smallest.
+- **More chunks cost more than manifest bytes**: the downloader requests each missing chunk
+  separately, so 1220 missing chunks means 1220 requests (32 in flight) where plain CDC needed
+  93. Batching requests would help if zip mode becomes common.
+
+So: **make archives reproducible first** ([reproducible-archives.md](reproducible-archives.md)),
+and use `--zip` for archives whose metadata can't be fixed. It stays opt-in for `add`, `share`
+and `publish`.

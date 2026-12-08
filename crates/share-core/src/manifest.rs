@@ -110,7 +110,7 @@ mod tests {
 
     fn build(data: &[u8], strategy: Strategy) -> ManifestMeta {
         let mut b = ManifestBuilder::new("file.bin", strategy);
-        for c in chunks(data, strategy).unwrap() {
+        for c in chunks(std::io::Cursor::new(data), strategy).unwrap() {
             b.push(&c.unwrap());
         }
         b.finish()

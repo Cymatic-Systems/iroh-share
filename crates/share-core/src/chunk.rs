@@ -1,7 +1,9 @@
-//! Content-defined (FastCDC) and fixed-size chunking.
+//! Content-defined (FastCDC), zip-aware and fixed-size chunking.
 
+use std::collections::VecDeque;
 use std::fmt;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::sync::{Arc, Mutex};
 
 use fastcdc::v2020::{self as fcdc, StreamCDC};
 use serde::{Deserialize, Serialize};
@@ -51,6 +53,17 @@ impl ChunkerConfig {
     }
 }
 
+impl fmt::Display for ChunkerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if *self == Self::with_avg(self.avg) {
+            write!(f, "avg {}", fmt_size(self.avg))
+        } else {
+            let (min, avg, max) = (fmt_size(self.min), fmt_size(self.avg), fmt_size(self.max));
+            write!(f, "{min}/{avg}/{max}")
+        }
+    }
+}
+
 impl Default for ChunkerConfig {
     fn default() -> Self {
         Self::with_avg(DEFAULT_AVG)
@@ -62,13 +75,19 @@ impl Default for ChunkerConfig {
 #[serde(rename_all = "snake_case")]
 pub enum Strategy {
     Cdc(ChunkerConfig),
-    Fixed { size: u32 },
+    Fixed {
+        size: u32,
+    },
+    /// CDC that also cuts wherever a zip entry's header or data starts, so per-entry metadata
+    /// churn doesn't spill into the chunks holding unchanged entries. Plain CDC for files that
+    /// aren't zip archives.
+    Zip(ChunkerConfig),
 }
 
 impl Strategy {
     pub fn validate(&self) -> Result<(), ConfigError> {
         match self {
-            Strategy::Cdc(cfg) => cfg.validate(),
+            Strategy::Cdc(cfg) | Strategy::Zip(cfg) => cfg.validate(),
             Strategy::Fixed { size: 0 } => Err(ConfigError("fixed chunk size must be > 0".into())),
             Strategy::Fixed { .. } => Ok(()),
         }
@@ -84,17 +103,9 @@ impl Default for Strategy {
 impl fmt::Display for Strategy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Strategy::Cdc(c) if *c == ChunkerConfig::with_avg(c.avg) => {
-                write!(f, "cdc avg {}", fmt_size(c.avg))
-            }
-            Strategy::Cdc(c) => write!(
-                f,
-                "cdc {}/{}/{}",
-                fmt_size(c.min),
-                fmt_size(c.avg),
-                fmt_size(c.max)
-            ),
+            Strategy::Cdc(c) => write!(f, "cdc {c}"),
             Strategy::Fixed { size } => write!(f, "fixed {}", fmt_size(*size)),
+            Strategy::Zip(c) => write!(f, "zip {c}"),
         }
     }
 }
@@ -140,9 +151,19 @@ impl Chunk {
     }
 }
 
-pub fn chunks<R: Read>(reader: R, strategy: Strategy) -> Result<Chunks<R>, ConfigError> {
+/// Splits `reader` into chunks. Only [`Strategy::Zip`] seeks: it reads the archive's directory
+/// first, then chunks the whole file from its start. An I/O error ends the iteration.
+pub fn chunks<R: Read + Seek>(reader: R, strategy: Strategy) -> Result<Chunks<R>, ConfigError> {
     strategy.validate()?;
     let inner = match strategy {
+        Strategy::Zip(cfg) => Inner::Zip(Box::new(ZipChunks {
+            reader: Arc::new(Mutex::new(reader)),
+            cfg,
+            cuts: None,
+            pos: 0,
+            len: 0,
+            segment: None,
+        })),
         Strategy::Cdc(c) => Inner::Cdc(StreamCDC::new(
             reader,
             c.min as usize,
@@ -163,6 +184,7 @@ pub struct Chunks<R: Read>(Inner<R>);
 
 enum Inner<R: Read> {
     Cdc(StreamCDC<R>),
+    Zip(Box<ZipChunks<R>>),
     Fixed {
         reader: R,
         size: usize,
@@ -171,7 +193,7 @@ enum Inner<R: Read> {
     },
 }
 
-impl<R: Read> Iterator for Chunks<R> {
+impl<R: Read + Seek> Iterator for Chunks<R> {
     type Item = io::Result<Chunk>;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -180,6 +202,7 @@ impl<R: Read> Iterator for Chunks<R> {
                 r.map(|c| Chunk::new(c.offset, c.data))
                     .map_err(io::Error::from)
             }),
+            Inner::Zip(z) => z.next(),
             Inner::Fixed {
                 reader,
                 size,
@@ -214,6 +237,116 @@ impl<R: Read> Iterator for Chunks<R> {
     }
 }
 
+/// CDC within each span between zip boundaries. Every span is chunked as if it were a file of
+/// its own, so with no boundaries this is exactly [`Strategy::Cdc`].
+struct ZipChunks<R: Read> {
+    // Shared with the span being chunked, since `StreamCDC` owns its source.
+    reader: Arc<Mutex<R>>,
+    cfg: ChunkerConfig,
+    /// Boundaries still ahead; `None` until the archive has been read.
+    cuts: Option<VecDeque<u64>>,
+    /// Where the next span starts.
+    pos: u64,
+    len: u64,
+    /// The span being chunked, and where it starts.
+    segment: Option<(u64, StreamCDC<Span<R>>)>,
+}
+
+struct Span<R> {
+    reader: Arc<Mutex<R>>,
+    remaining: u64,
+}
+
+impl<R: Read> Read for Span<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let max = buf
+            .len()
+            .min(self.remaining.try_into().unwrap_or(usize::MAX));
+        if max == 0 {
+            return Ok(0);
+        }
+        let n = self
+            .reader
+            .lock()
+            .expect("reader lock")
+            .read(&mut buf[..max])?;
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+}
+
+impl<R: Read + Seek> ZipChunks<R> {
+    fn start(&mut self) -> io::Result<()> {
+        let mut reader = self.reader.lock().expect("reader lock");
+        self.len = reader.seek(SeekFrom::End(0))?;
+        let cuts = crate::archive::boundaries(&mut *reader)?.unwrap_or_default();
+        reader.seek(SeekFrom::Start(0))?;
+        self.cuts = Some(cuts.into());
+        Ok(())
+    }
+
+    fn next(&mut self) -> Option<io::Result<Chunk>> {
+        let next = match self.cuts {
+            None => self.start().err().map(Err).or_else(|| self.advance()),
+            Some(_) => self.advance(),
+        };
+        if let Some(Err(_)) = next {
+            // Stop after the first error rather than carry on from an unknown position.
+            self.cuts = Some(VecDeque::new());
+            self.pos = self.len;
+            self.segment = None;
+        }
+        next
+    }
+
+    fn advance(&mut self) -> Option<io::Result<Chunk>> {
+        loop {
+            if let Some((start, cdc)) = &mut self.segment {
+                match cdc.next() {
+                    Some(r) => {
+                        return Some(
+                            r.map(|c| Chunk::new(*start + c.offset, c.data))
+                                .map_err(io::Error::from),
+                        );
+                    }
+                    None => self.segment = None,
+                }
+            }
+            if self.pos >= self.len {
+                return None;
+            }
+            let cuts = self.cuts.as_mut().expect("started");
+            let end = cuts.pop_front().unwrap_or(self.len);
+            let (start, span) = (self.pos, end - self.pos);
+            self.pos = end;
+            // CDC never cuts before `min`, so a span this short is one chunk either way.
+            if span <= u64::from(self.cfg.min) {
+                let mut data = vec![0; span as usize];
+                let read = self
+                    .reader
+                    .lock()
+                    .expect("reader lock")
+                    .read_exact(&mut data);
+                return Some(read.map(|()| Chunk::new(start, data)));
+            }
+            let source = Span {
+                reader: self.reader.clone(),
+                remaining: span,
+            };
+            let cdc = StreamCDC::new(
+                source,
+                self.cfg.min as usize,
+                self.cfg.avg as usize,
+                self.cfg.max as usize,
+            );
+            self.segment = Some((start, cdc));
+        }
+    }
+}
+
 /// Returns fewer bytes than `buf.len()` only at EOF.
 fn read_full(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
     let mut filled = 0;
@@ -233,11 +366,15 @@ mod tests {
     use proptest::prelude::{Just, any, prop_assert, prop_assert_eq, prop_oneof, proptest};
     use proptest::strategy::Strategy as _;
 
+    use zip::DateTime;
+    use zip::write::SimpleFileOptions;
+
     use super::*;
-    use crate::testutil::random_bytes;
+    use crate::analyze::compare;
+    use crate::testutil::{random_bytes, zip_archive};
 
     fn collect(data: &[u8], strategy: Strategy) -> Vec<Chunk> {
-        chunks(data, strategy)
+        chunks(io::Cursor::new(data), strategy)
             .unwrap()
             .collect::<io::Result<Vec<_>>>()
             .unwrap()
@@ -276,7 +413,8 @@ mod tests {
         ];
         for c in bad {
             assert!(c.validate().is_err(), "{c:?} should be rejected");
-            assert!(chunks(&[][..], Strategy::Cdc(c)).is_err());
+            assert!(chunks(io::Cursor::new([]), Strategy::Cdc(c)).is_err());
+            assert!(chunks(io::Cursor::new([]), Strategy::Zip(c)).is_err());
         }
         assert!(Strategy::Fixed { size: 0 }.validate().is_err());
     }
@@ -306,22 +444,95 @@ mod tests {
     fn display_labels() {
         assert_eq!(Strategy::default().to_string(), "cdc avg 16KiB");
         assert_eq!(Strategy::Fixed { size: 4096 }.to_string(), "fixed 4KiB");
+        assert_eq!(Strategy::Zip(SMALL).to_string(), "zip avg 256B");
         let custom = cfg(64, 1024, 2 * 1024 * 1024);
         assert_eq!(Strategy::Cdc(custom).to_string(), "cdc 64B/1KiB/2MiB");
     }
 
     #[test]
     fn strategy_serde_roundtrip() {
-        for s in [Strategy::default(), Strategy::Fixed { size: 4096 }] {
+        for s in [
+            Strategy::default(),
+            Strategy::Fixed { size: 4096 },
+            Strategy::Zip(SMALL),
+        ] {
             let bytes = postcard::to_allocvec(&s).unwrap();
             assert_eq!(postcard::from_bytes::<Strategy>(&bytes).unwrap(), s);
         }
+    }
+
+    #[test]
+    fn zip_without_an_archive_is_plain_cdc() {
+        for len in [0, 100, 5000, 64 * 1024] {
+            let data = random_bytes(len as u64, len);
+            assert_eq!(
+                collect(&data, Strategy::Zip(SMALL)),
+                collect(&data, Strategy::Cdc(SMALL))
+            );
+        }
+    }
+
+    /// A JAR-like archive: `count` compressible entries, stamped with `day`.
+    fn jar(count: u64, day: u8, changed: Option<u64>) -> Vec<u8> {
+        let entries: Vec<(String, Vec<u8>)> = (0..count)
+            .map(|i| {
+                let seed = if Some(i) == changed { 1000 + i } else { i };
+                let words = random_bytes(seed, 200 + (i as usize % 7) * 900);
+                let text: Vec<u8> = words
+                    .iter()
+                    .map(|b| b"abcdefgh  \n"[*b as usize % 11])
+                    .collect();
+                (format!("com/example/C{i}.class"), text)
+            })
+            .collect();
+        let refs: Vec<(&str, &[u8])> = entries
+            .iter()
+            .map(|(n, d)| (n.as_str(), d.as_slice()))
+            .collect();
+        let stamp = DateTime::from_date_and_time(2026, 1, day, 12, 0, 0).unwrap();
+        zip_archive(
+            &refs,
+            SimpleFileOptions::default().last_modified_time(stamp),
+        )
+    }
+
+    #[test]
+    fn zip_cuts_at_every_entry_boundary() {
+        let archive = jar(300, 1, None);
+        let cuts = crate::archive::boundaries(&mut io::Cursor::new(&archive))
+            .unwrap()
+            .unwrap();
+        let cfg = ChunkerConfig::with_avg(1024);
+        let cs = collect(&archive, Strategy::Zip(cfg));
+        let starts: std::collections::HashSet<u64> = cs.iter().map(|c| c.offset).collect();
+        for cut in &cuts {
+            assert!(starts.contains(cut), "no chunk starts at {cut}");
+        }
+        assert_eq!(
+            cs.iter().flat_map(|c| c.data.clone()).collect::<Vec<_>>(),
+            archive
+        );
+    }
+
+    #[test]
+    fn zip_keeps_unchanged_entries_when_timestamps_move() {
+        let (old, new) = (jar(300, 1, None), jar(300, 2, Some(7)));
+        let needed = |s| {
+            compare(io::Cursor::new(&old), io::Cursor::new(&new), s)
+                .unwrap()
+                .needed_pct()
+        };
+        let cfg = ChunkerConfig::with_avg(4 * KIB);
+        let (cdc, zip) = (needed(Strategy::Cdc(cfg)), needed(Strategy::Zip(cfg)));
+        assert!(cdc > 90.0, "cdc {cdc:.1}%");
+        assert!(zip < 15.0, "zip {zip:.1}%");
     }
 
     fn strategies() -> impl proptest::strategy::Strategy<Value = Strategy> {
         prop_oneof![
             Just(Strategy::Cdc(SMALL)),
             Just(Strategy::Cdc(ChunkerConfig::with_avg(1024))),
+            Just(Strategy::Zip(SMALL)),
             (1u32..2048).prop_map(|size| Strategy::Fixed { size }),
         ]
     }

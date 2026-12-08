@@ -1,5 +1,6 @@
 //! Import/export against a local store, no networking.
 
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use iroh_blobs::hashseq::HashSeq;
@@ -54,6 +55,51 @@ async fn import_export_roundtrip() {
         let mode = std::fs::metadata(&out).unwrap().permissions().mode();
         assert_ne!(mode & 0o044, 0, "export should not be owner-only: {mode:o}");
     }
+}
+
+/// A JAR-like archive whose entries are stamped with `day`; entry `changed` gets new content.
+fn jar(day: u8, changed: usize) -> Vec<u8> {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+    let stamp = zip::DateTime::from_date_and_time(2026, 1, day, 12, 0, 0).unwrap();
+    let options = SimpleFileOptions::default().last_modified_time(stamp);
+    let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for i in 0..100 {
+        let seed = if i == changed { 1000 } else { i as u64 };
+        let text: Vec<u8> = random_bytes(seed, 3000)
+            .iter()
+            .map(|b| b"abcdef \n"[*b as usize % 8])
+            .collect();
+        w.start_file(format!("com/example/C{i}.class"), options)
+            .unwrap();
+        w.write_all(&text).unwrap();
+    }
+    w.finish().unwrap().into_inner()
+}
+
+#[tokio::test]
+async fn zip_chunking_reuses_entries_across_rebuilds() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = MemStore::new();
+    let zip_4k = Strategy::Zip(ChunkerConfig::with_avg(4096));
+    let (v1, v2) = (jar(1, usize::MAX), jar(2, 7));
+    import(&store, &write(dir.path(), "a.jar", &v1), zip_4k, "v1")
+        .await
+        .unwrap();
+    let second = import(&store, &write(dir.path(), "b.jar", &v2), zip_4k, "v2")
+        .await
+        .unwrap();
+    assert_eq!(second.meta.strategy, zip_4k);
+    assert!(
+        second.added_bytes * 10 < v2.len() as u64,
+        "added {} of {} bytes",
+        second.added_bytes,
+        v2.len()
+    );
+
+    let out = dir.path().join("out.jar");
+    export(&store, second.root, &out).await.unwrap();
+    assert_eq!(std::fs::read(&out).unwrap(), v2);
 }
 
 #[tokio::test]
@@ -151,11 +197,12 @@ async fn export_rejects_wrong_file_hash() {
     let chunk = store.add_bytes(b"real data".to_vec()).await.unwrap().hash;
 
     let mut builder = ManifestBuilder::new("f", Strategy::Fixed { size: 9 });
-    let fake = iroh_share_core::chunk::chunks(&b"fake data"[..], Strategy::Fixed { size: 9 })
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap();
+    let fake =
+        iroh_share_core::chunk::chunks(Cursor::new(b"fake data"), Strategy::Fixed { size: 9 })
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
     builder.push(&fake);
     let root = add_version(&store, builder.finish().encode(), &[chunk]).await;
 
@@ -176,7 +223,9 @@ async fn export_reports_missing_chunk() {
     let store = MemStore::new();
     let data = b"0123456789".to_vec();
     let mut builder = ManifestBuilder::new("f", Strategy::Fixed { size: 10 });
-    for c in iroh_share_core::chunk::chunks(&data[..], Strategy::Fixed { size: 10 }).unwrap() {
+    for c in
+        iroh_share_core::chunk::chunks(Cursor::new(&data), Strategy::Fixed { size: 10 }).unwrap()
+    {
         builder.push(&c.unwrap());
     }
     let absent = Hash::new(&data);

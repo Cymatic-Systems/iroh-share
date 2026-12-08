@@ -62,11 +62,21 @@ pub struct AddArgs {
     /// CDC average chunk size (e.g. 16k).
     #[arg(long = "cdc", value_name = "AVG", value_parser = parse_size, default_value = "16k")]
     pub cdc: u32,
+
+    /// Also cut chunks where zip entries start (JAR, APK, zip), so entries whose bytes are
+    /// unchanged are reused even if their timestamps changed. Other files chunk as usual.
+    #[arg(long)]
+    pub zip: bool,
 }
 
 impl AddArgs {
     pub fn strategy(&self) -> Result<Strategy> {
-        let s = Strategy::Cdc(ChunkerConfig::with_avg(self.cdc));
+        let cfg = ChunkerConfig::with_avg(self.cdc);
+        let s = if self.zip {
+            Strategy::Zip(cfg)
+        } else {
+            Strategy::Cdc(cfg)
+        };
         s.validate()
             .with_context(|| format!("unsupported strategy: {s}"))?;
         Ok(s)
@@ -132,6 +142,10 @@ pub struct PublishArgs {
     /// CDC average chunk size (e.g. 16k).
     #[arg(long = "cdc", value_name = "AVG", value_parser = parse_size, default_value = "16k")]
     pub cdc: u32,
+
+    /// Also cut chunks where zip entries start; see `add --zip`.
+    #[arg(long)]
+    pub zip: bool,
 }
 
 impl PublishArgs {
@@ -140,6 +154,7 @@ impl PublishArgs {
             file: self.file.clone(),
             tag: Some(self.channel.clone()),
             cdc: self.cdc,
+            zip: self.zip,
         }
     }
 }
@@ -179,6 +194,10 @@ pub struct AnalyzeArgs {
     #[arg(long, value_name = "SIZE", value_parser = parse_size)]
     pub fixed: Vec<u32>,
 
+    /// Zip-aware CDC (cuts at zip entry boundaries) with this average chunk size. Repeatable.
+    #[arg(long, value_name = "AVG", value_parser = parse_size)]
+    pub zip: Vec<u32>,
+
     /// Print JSON instead of a table.
     #[arg(long)]
     pub json: bool,
@@ -186,7 +205,7 @@ pub struct AnalyzeArgs {
 
 impl AnalyzeArgs {
     pub fn strategies(&self) -> Result<Vec<Strategy>> {
-        if self.cdc.is_empty() && self.fixed.is_empty() {
+        if self.cdc.is_empty() && self.fixed.is_empty() && self.zip.is_empty() {
             return Ok(vec![
                 Strategy::Fixed { size: 16 * KIB },
                 Strategy::Cdc(ChunkerConfig::with_avg(16 * KIB)),
@@ -198,8 +217,13 @@ impl AnalyzeArgs {
             .cdc
             .iter()
             .map(|&avg| Strategy::Cdc(ChunkerConfig::with_avg(avg)));
+        let zip = self
+            .zip
+            .iter()
+            .map(|&avg| Strategy::Zip(ChunkerConfig::with_avg(avg)));
         fixed
             .chain(cdc)
+            .chain(zip)
             .map(|s| {
                 s.validate()
                     .with_context(|| format!("unsupported strategy: {s}"))?;
@@ -369,6 +393,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn zip_flag_picks_zip_aware_chunking() {
+        let strategy = |argv: &[&str]| match Cli::try_parse_from(argv).unwrap().command {
+            Command::Add(a) => a.strategy().unwrap(),
+            Command::Publish(p) => p.add_args().strategy().unwrap(),
+            other => panic!("unexpected {other:?}"),
+        };
+        let cfg = |avg| ChunkerConfig::with_avg(avg);
+        assert_eq!(
+            strategy(&["iroh-share", "add", "f"]),
+            Strategy::Cdc(cfg(16 * KIB))
+        );
+        assert_eq!(
+            strategy(&["iroh-share", "add", "f", "--zip", "--cdc", "4k"]),
+            Strategy::Zip(cfg(4 * KIB))
+        );
+        assert_eq!(
+            strategy(&["iroh-share", "publish", "c", "f", "--zip"]),
+            Strategy::Zip(cfg(16 * KIB))
+        );
+    }
+
     fn analyze(args: &[&str]) -> AnalyzeArgs {
         let argv = ["iroh-share", "analyze", "a", "b"].iter().chain(args);
         match Cli::try_parse_from(argv).unwrap().command {
@@ -390,15 +436,18 @@ mod tests {
 
     #[test]
     fn analyze_explicit_strategies() {
-        let s = analyze(&["--cdc", "8k", "--avg", "64k", "--fixed", "4k"])
-            .strategies()
-            .unwrap();
+        let s = analyze(&[
+            "--cdc", "8k", "--avg", "64k", "--fixed", "4k", "--zip", "4k",
+        ])
+        .strategies()
+        .unwrap();
         assert_eq!(
             s,
             [
                 Strategy::Fixed { size: 4096 },
                 Strategy::Cdc(ChunkerConfig::with_avg(8192)),
                 Strategy::Cdc(ChunkerConfig::with_avg(65536)),
+                Strategy::Zip(ChunkerConfig::with_avg(4096)),
             ]
         );
     }

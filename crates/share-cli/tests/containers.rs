@@ -10,7 +10,7 @@
 
 use std::cell::RefCell;
 use std::fs::File;
-use std::io::Write;
+use std::io::{Cursor, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -291,9 +291,13 @@ fn versions() -> (Vec<u8>, Vec<u8>) {
 }
 
 fn predicted_chunks(v1: &[u8], v2: &[u8]) -> u64 {
-    compare(v1, v2, Strategy::Cdc(ChunkerConfig::with_avg(16 * KIB)))
-        .unwrap()
-        .missing_distinct_chunks
+    compare(
+        Cursor::new(v1),
+        Cursor::new(v2),
+        Strategy::Cdc(ChunkerConfig::with_avg(16 * KIB)),
+    )
+    .unwrap()
+    .missing_distinct_chunks
 }
 
 fn node_id(data_dir: &Path) -> String {
@@ -325,8 +329,8 @@ async fn fetch_between_containers_on_separate_networks() {
         std::fs::create_dir_all(root.join("out").join(tag)).unwrap();
     }
     let overlap = compare(
-        &v1[..],
-        &v2[..],
+        Cursor::new(&v1),
+        Cursor::new(&v2),
         Strategy::Cdc(ChunkerConfig::with_avg(16 * KIB)),
     )
     .unwrap();
