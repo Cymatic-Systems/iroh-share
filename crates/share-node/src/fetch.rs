@@ -6,7 +6,8 @@ use iroh::address_lookup::MemoryLookup;
 use iroh::endpoint::TransportAddrUsage;
 use iroh::{Endpoint, EndpointAddr, EndpointId, TransportAddr};
 use iroh_blobs::api::downloader::{
-    DownloadProgress, DownloadProgressItem, DownloadRequest, Downloader, Shuffled, SplitStrategy,
+    ContentDiscovery, DownloadProgress, DownloadProgressItem, DownloadRequest, Downloader,
+    Shuffled, SplitStrategy,
 };
 use iroh_blobs::hashseq::HashSeq;
 use iroh_blobs::protocol::{ChunkRanges, GetRequest};
@@ -14,8 +15,9 @@ use iroh_blobs::ticket::BlobTicket;
 use iroh_blobs::util::connection_pool;
 use iroh_blobs::{BlobFormat, HashAndFormat};
 use iroh_share_core::manifest::ManifestMeta;
-use n0_future::{BufferedStreamExt, StreamExt};
+use n0_future::{BufferedStreamExt, FuturesUnordered, StreamExt};
 use tokio::io::AsyncWriteExt;
+use tokio::sync::watch;
 
 use crate::store::load_manifest;
 use crate::{Error, Hash, Result, Store};
@@ -87,6 +89,8 @@ pub struct Fetched {
     pub fetched_bytes: u64,
     /// Which providers supplied the fetched chunks.
     pub served: Vec<Served>,
+    /// Providers that failed the connection check and were asked for nothing.
+    pub unreachable: Vec<EndpointId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,6 +150,7 @@ pub async fn fetch(
         fetched_chunks: 0,
         fetched_bytes: 0,
         served: Vec::new(),
+        unreachable: Vec::new(),
     };
     let missing = count_reuse(store, &seq, &mut fetched).await?;
     on_progress(FetchProgress::Started {
@@ -153,8 +158,14 @@ pub async fn fetch(
         bytes: fetched.fetched_bytes,
     });
     if !missing.is_empty() {
-        fetched.served =
-            download_chunks(&downloader, &missing, providers, &mut on_progress).await?;
+        (fetched.served, fetched.unreachable) = download_chunks(
+            endpoint,
+            &downloader,
+            &missing,
+            &providers,
+            &mut on_progress,
+        )
+        .await?;
         for s in &mut fetched.served {
             s.paths = active_paths(endpoint, s.provider).await;
         }
@@ -172,38 +183,127 @@ pub async fn fetch(
     Ok(fetched)
 }
 
-/// Fetches `missing` (hash to length), each chunk tried against the providers in a random
-/// order, and tallies who served what. Chunks no provider could supply are left missing.
+/// Fetches `missing` (hash to length) from the reachable providers and tallies who served what.
+/// Providers are checked first because the pool does not remember failed connects, so a dead
+/// one would cost a connect timeout per chunk.
 async fn download_chunks(
+    endpoint: &Endpoint,
     downloader: &Downloader,
     missing: &HashMap<Hash, u32>,
-    providers: Vec<EndpointId>,
+    providers: &[EndpointId],
     on_progress: &mut impl FnMut(FetchProgress),
-) -> Result<Vec<Served>> {
+) -> Result<(Vec<Served>, Vec<EndpointId>)> {
+    let mut checks: FuturesUnordered<_> = providers
+        .iter()
+        .map(|&id| check_provider(endpoint, id))
+        .collect();
+    let mut unreachable = Vec::new();
+    let first = loop {
+        match checks.next().await {
+            Some((id, true)) => break id,
+            Some((id, false)) => unreachable.push(id),
+            None => return Err(Error::Unreachable(providers.len())),
+        }
+    };
+    let mut checks_done = checks.is_empty();
+    let (checked, rx) = watch::channel(Checked {
+        ids: vec![first],
+        done: checks_done,
+    });
+
     let mut results = n0_future::stream::iter(missing.iter())
         .map(|(&hash, &len)| {
-            let request =
-                DownloadRequest::new(hash, Shuffled::new(providers.clone()), SplitStrategy::None);
+            let request = DownloadRequest::new(hash, Reachable(rx.clone()), SplitStrategy::None);
             let download = downloader.download_with_opts(request);
             async move { (len, download_chunk(download, hash).await) }
         })
         .buffered_unordered(PARALLEL_CHUNKS);
     let mut served = BTreeMap::<EndpointId, Served>::new();
     let mut received = 0;
-    while let Some((len, provider)) = results.next().await {
-        let Some(provider) = provider? else { continue };
-        let s = served.entry(provider).or_insert(Served {
-            provider,
-            chunks: 0,
-            bytes: 0,
-            paths: Vec::new(),
-        });
-        s.chunks += 1;
-        s.bytes += u64::from(len);
-        received += u64::from(len);
-        on_progress(FetchProgress::Received(received));
+    loop {
+        tokio::select! {
+            result = results.next() => {
+                let Some((len, provider)) = result else { break };
+                let Some(provider) = provider? else { continue };
+                let s = served.entry(provider).or_insert(Served {
+                    provider,
+                    chunks: 0,
+                    bytes: 0,
+                    paths: Vec::new(),
+                });
+                s.chunks += 1;
+                s.bytes += u64::from(len);
+                received += u64::from(len);
+                on_progress(FetchProgress::Received(received));
+            }
+            check = checks.next(), if !checks_done => match check {
+                Some((id, true)) => checked.send_modify(|c| c.ids.push(id)),
+                Some((id, false)) => unreachable.push(id),
+                None => {
+                    checks_done = true;
+                    checked.send_modify(|c| c.done = true);
+                }
+            },
+        }
     }
-    Ok(served.into_values().collect())
+    Ok((served.into_values().collect(), unreachable))
+}
+
+/// Providers that passed their check, in order. `ids` only grows.
+#[derive(Debug, Clone)]
+struct Checked {
+    ids: Vec<EndpointId>,
+    done: bool,
+}
+
+/// The providers that have passed so far, shuffled, then each one that passes later.
+#[derive(Debug)]
+struct Reachable(watch::Receiver<Checked>);
+
+impl ContentDiscovery for Reachable {
+    fn find_providers(&self, content: HashAndFormat) -> n0_future::stream::Boxed<EndpointId> {
+        let mut rx = self.0.clone();
+        let now = rx.borrow_and_update().ids.clone();
+        let later = n0_future::stream::unfold((rx, now.len()), |(mut rx, offered)| async move {
+            loop {
+                let (next, done) = {
+                    let checked = rx.borrow_and_update();
+                    (checked.ids.get(offered).copied(), checked.done)
+                };
+                if let Some(id) = next {
+                    return Some((id, (rx, offered + 1)));
+                }
+                if done {
+                    return None;
+                }
+                rx.changed().await.ok()?;
+            }
+        });
+        Shuffled::new(now)
+            .find_providers(content)
+            .chain(later)
+            .boxed()
+    }
+}
+
+/// Whether `id` accepts a blobs connection within the connect timeout.
+async fn check_provider(endpoint: &Endpoint, id: EndpointId) -> (EndpointId, bool) {
+    let ok =
+        match tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect(id, iroh_blobs::ALPN)).await {
+            Ok(Ok(conn)) => {
+                conn.close(0u32.into(), b"checked");
+                true
+            }
+            Ok(Err(e)) => {
+                tracing::warn!(%id, "skipping provider: {e}");
+                false
+            }
+            Err(_) => {
+                tracing::warn!(%id, "skipping provider: no connection within {CONNECT_TIMEOUT:?}");
+                false
+            }
+        };
+    (id, ok)
 }
 
 async fn active_paths(endpoint: &Endpoint, id: EndpointId) -> Vec<TransportAddr> {

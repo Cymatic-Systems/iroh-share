@@ -1,10 +1,10 @@
 //! Nodes on loopback, no relay or address lookup.
 
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use iroh::endpoint::presets;
-use iroh::{Endpoint, EndpointAddr, RelayMode};
+use iroh::{Endpoint, EndpointAddr, RelayMode, SecretKey, TransportAddr};
 use iroh_blobs::BlobFormat;
 use iroh_blobs::hashseq::HashSeq;
 use iroh_blobs::ticket::BlobTicket;
@@ -249,6 +249,78 @@ async fn missing_chunks_fail_over_to_another_provider() {
     assert_eq!(total_served(&fetched), fetched.fetched_chunks);
     assert_eq!(fetcher.exported(dir.path(), root).await, data);
     for p in [full, half, fetcher] {
+        p.shutdown().await;
+    }
+}
+
+/// A provider that never answers. Keep the socket alive so the port is not reused.
+fn dead_provider() -> (std::net::UdpSocket, EndpointAddr) {
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = TransportAddr::Ip(socket.local_addr().unwrap());
+    (
+        socket,
+        EndpointAddr::from_parts(SecretKey::generate().public(), [addr]),
+    )
+}
+
+#[tokio::test]
+async fn dead_provider_does_not_stall_fetch() {
+    let dir = tempfile::tempdir().unwrap();
+    let (provider, fetcher) = (Peer::mem().await, Peer::mem().await);
+    let (_socket, dead) = dead_provider();
+    let data = random_bytes(8, 1 << 20);
+    let root = provider.publish(dir.path(), "f", &data).await;
+
+    let source = provider.source(root).await.with_provider(dead.clone());
+    let start = Instant::now();
+    let fetched = fetcher.fetch(&source).await.unwrap();
+    let elapsed = start.elapsed();
+    assert!(elapsed < Duration::from_secs(8), "took {elapsed:?}");
+    assert_eq!(fetched.served.len(), 1, "{:?}", fetched.served);
+    assert_eq!(fetched.served[0].provider, provider.id());
+    assert_eq!(total_served(&fetched), fetched.fetched_chunks);
+    assert_eq!(fetcher.exported(dir.path(), root).await, data);
+    for p in [provider, fetcher] {
+        p.shutdown().await;
+    }
+}
+
+/// Relies on the failed check finishing before the last chunk, after which checks are dropped.
+#[tokio::test]
+async fn failed_provider_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let (provider, fetcher) = (Peer::mem().await, Peer::mem().await);
+    // No addresses, so connecting fails at once.
+    let nowhere = EndpointAddr::from(SecretKey::generate().public());
+    let data = random_bytes(9, 1 << 20);
+    let root = provider.publish(dir.path(), "f", &data).await;
+
+    let source = provider.source(root).await.with_provider(nowhere.clone());
+    let fetched = fetcher.fetch(&source).await.unwrap();
+    assert_eq!(fetched.unreachable, vec![nowhere.id]);
+    assert_eq!(total_served(&fetched), fetched.fetched_chunks);
+    assert_eq!(fetcher.exported(dir.path(), root).await, data);
+    for p in [provider, fetcher] {
+        p.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn no_reachable_provider_fails_without_trying_chunks() {
+    let dir = tempfile::tempdir().unwrap();
+    let full = Peer::mem().await;
+    let root = full
+        .publish(dir.path(), "f", &random_bytes(10, 256 * 1024))
+        .await;
+    let fetcher = partial_copy(&full.store, root, |_| false).await;
+    let nowhere = EndpointAddr::from(SecretKey::generate().public());
+
+    let err = fetcher
+        .fetch(&Source::new(root, vec![nowhere]))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Unreachable(1)), "{err}");
+    for p in [full, fetcher] {
         p.shutdown().await;
     }
 }
