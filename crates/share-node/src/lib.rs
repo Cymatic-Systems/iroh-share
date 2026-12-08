@@ -47,6 +47,8 @@ pub enum Error {
     Download(String),
     #[error("{0} chunks could not be downloaded from any provider; fetch again to resume")]
     Incomplete(u64),
+    #[error("none of the {0} providers could be reached; fetch again to resume")]
+    Unreachable(usize),
     #[error("channel: {0}")]
     Channel(String),
     #[error(transparent)]

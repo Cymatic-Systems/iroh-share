@@ -116,6 +116,9 @@ pub(super) fn report(fetched: &Fetched, out: &Path) {
             }
         );
     }
+    for id in &fetched.unreachable {
+        println!("skipped {id}  unreachable");
+    }
     println!("wrote   {}", out.display());
 }
 
