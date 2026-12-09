@@ -104,7 +104,8 @@ pub struct Served {
 
 /// Downloads the version described by `source` into `store`, requesting only the chunks it
 /// lacks, spread across the providers, and points `tag` (default: the manifest's file name)
-/// at it. Chunks received before a failure stay in the store, so fetching again resumes.
+/// at it. Chunks received before a failure stay in the store, kept from garbage collection by
+/// a [`partial_tag`] until the version is complete, so fetching again resumes.
 #[inline(never)]
 pub fn fetch<'a>(
     store: &'a Store,
@@ -125,8 +126,8 @@ async fn fetch_impl(
 ) -> Result<Fetched> {
     let root = source.root;
     let content = HashAndFormat::hash_seq(root);
-    // Protects partial downloads until the named tag is set.
-    let _guard = store.tags().temp_tag(content).await?;
+    let partial = partial_tag(root);
+    store.tags().set(&partial, content).await?;
 
     endpoint
         .address_lookup()
@@ -185,7 +186,13 @@ async fn fetch_impl(
         }
     }
     store.tags().set(&fetched.tag, content).await?;
+    store.tags().delete(&partial).await?;
     Ok(fetched)
+}
+
+/// The tag that keeps the chunks of an unfinished download of `root`.
+pub fn partial_tag(root: Hash) -> String {
+    format!("{}partial/{root}", crate::store::INTERNAL_TAG_PREFIX)
 }
 
 /// Fetches `missing` (hash to length) from the reachable providers and tallies who served what.

@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use crate::fetch::Source;
 use crate::node::Node;
 use crate::publish::Imported;
-use crate::{Error, Hash, Result};
+use crate::{Error, Hash, Result, Store};
 
 pub const CHANNEL_ALPN: &[u8] = b"/iroh-share/channel/0";
 
@@ -620,6 +620,40 @@ impl Publisher {
 /// `<channel>@<seq>` for each one.
 pub fn version_tag(channel: &str, seq: u64) -> String {
     format!("{channel}@{seq}")
+}
+
+/// Deletes the version tags of all but the newest `keep` versions of `channel` in `store`, so
+/// garbage collection can reclaim the chunks only they use. The `<channel>` tag stays on the
+/// latest version. Returns the sequence numbers whose tags were deleted, oldest first.
+#[inline(never)]
+pub fn prune_versions<'a>(
+    store: &'a Store,
+    channel: &'a str,
+    keep: usize,
+) -> crate::BoxFuture<'a, Result<Vec<u64>>> {
+    Box::pin(prune_versions_impl(store, channel, keep))
+}
+
+async fn prune_versions_impl(store: &Store, channel: &str, keep: usize) -> Result<Vec<u64>> {
+    let prefix = format!("{channel}@");
+    let mut tags = store.tags().list_prefix(prefix.as_bytes()).await?;
+    let mut seqs = Vec::new();
+    while let Some(info) = tags.next().await {
+        let info = info?;
+        // Another channel's tags can share the prefix (`a@1@2` for channel `a@1`).
+        let seq = std::str::from_utf8(&info.name.0)
+            .ok()
+            .and_then(|name| name.strip_prefix(&prefix))
+            .and_then(|s| s.parse::<u64>().ok());
+        seqs.extend(seq);
+    }
+    seqs.sort_unstable();
+    let excess = seqs.len().saturating_sub(keep);
+    let pruned = seqs[..excess].to_vec();
+    for &seq in &pruned {
+        store.tags().delete(version_tag(channel, seq)).await?;
+    }
+    Ok(pruned)
 }
 
 async fn tag(node: &Node, name: &str, root: Hash) -> Result<()> {

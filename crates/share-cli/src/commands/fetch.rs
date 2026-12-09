@@ -6,10 +6,10 @@ use iroh_share_node::fetch::{FetchProgress, Fetched, Source, export, fetch, targ
 use iroh_share_node::node::{bind_endpoint, load_or_create_secret_key};
 use iroh_share_node::{Endpoint, Store, TransportAddr};
 
-use super::{fmt_bytes, serve, with_store};
+use super::{Ctx, fmt_bytes, serve, with_store};
 use crate::cli::FetchArgs;
 
-pub async fn run(data_dir: &Path, args: FetchArgs) -> Result<()> {
+pub async fn run(ctx: &Ctx, args: FetchArgs) -> Result<()> {
     // Fail before downloading when the output is already known to clash.
     if let Some(out) = args.out.as_deref().filter(|p| !p.is_dir()) {
         ensure!(
@@ -23,9 +23,9 @@ pub async fn run(data_dir: &Path, args: FetchArgs) -> Result<()> {
         .iter()
         .cloned()
         .fold(Source::from_ticket(&args.ticket)?, Source::with_provider);
-    with_store(data_dir, |store| async move {
+    with_store(ctx, |store| async move {
         if args.serve {
-            let node = serve::start(data_dir, &store).await?;
+            let node = serve::start(ctx, &store).await?;
             match fetch_and_export(&store, node.endpoint(), &source, &args).await {
                 Ok(fetched) => {
                     println!("ticket  {}", node.ticket(fetched.root));
@@ -37,8 +37,8 @@ pub async fn run(data_dir: &Path, args: FetchArgs) -> Result<()> {
                 }
             }
         } else {
-            let key = load_or_create_secret_key(data_dir).context("loading the node key")?;
-            let endpoint = bind_endpoint(key).await?;
+            let key = load_or_create_secret_key(&ctx.data_dir).context("loading the node key")?;
+            let endpoint = bind_endpoint(key, ctx.config.relay()).await?;
             let result = fetch_and_export(&store, &endpoint, &source, &args).await;
             endpoint.close().await;
             result.map(drop)

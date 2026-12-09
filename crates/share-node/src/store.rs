@@ -1,24 +1,54 @@
 use std::path::Path;
+use std::time::Duration;
 
 use iroh_blobs::BlobFormat;
 use iroh_blobs::hashseq::HashSeq;
+use iroh_blobs::store::GcConfig;
+use iroh_blobs::store::fs::options::Options;
 use iroh_share_core::manifest::ManifestMeta;
 use n0_future::StreamExt;
 
 use crate::{Error, FsStore, Hash, Result, Store};
 
-#[inline(never)]
-pub fn open_store<'a>(data_dir: &'a Path) -> crate::BoxFuture<'a, Result<FsStore>> {
-    Box::pin(open_store_impl(data_dir))
+/// Tags starting with this are bookkeeping, not versions.
+pub const INTERNAL_TAG_PREFIX: &str = ".";
+
+#[derive(Debug, Clone, Default)]
+pub struct StoreOptions {
+    /// How often to delete blobs that no tag refers to. Every version is kept by its tag, and
+    /// an interrupted download by a partial tag, so this only reclaims chunks used solely by
+    /// versions whose tags were deleted. `None` never deletes anything.
+    pub gc_interval: Option<Duration>,
 }
 
-async fn open_store_impl(data_dir: &Path) -> Result<FsStore> {
+#[inline(never)]
+pub fn open_store<'a>(data_dir: &'a Path) -> crate::BoxFuture<'a, Result<FsStore>> {
+    open_store_with(data_dir, StoreOptions::default())
+}
+
+#[inline(never)]
+pub fn open_store_with<'a>(
+    data_dir: &'a Path,
+    opts: StoreOptions,
+) -> crate::BoxFuture<'a, Result<FsStore>> {
+    Box::pin(open_store_impl(data_dir, opts))
+}
+
+async fn open_store_impl(data_dir: &Path, opts: StoreOptions) -> Result<FsStore> {
     let dir = data_dir.join("blobs");
     tokio::fs::create_dir_all(&dir).await?;
-    FsStore::load(&dir).await.map_err(|e| Error::Open {
-        path: dir.display().to_string(),
-        message: e.to_string(),
-    })
+    let mut options = Options::new(&dir);
+    options.gc = opts.gc_interval.map(|interval| GcConfig {
+        interval,
+        add_protected: None,
+    });
+    let db = dir.join("blobs.db");
+    FsStore::load_with_opts(db, options)
+        .await
+        .map_err(|e| Error::Open {
+            path: dir.display().to_string(),
+            message: e.to_string(),
+        })
 }
 
 #[derive(Debug, Clone)]
@@ -81,6 +111,9 @@ async fn list_versions_impl(store: &Store) -> Result<Vec<Version>> {
     while let Some(info) = tags.next().await {
         let info = info?;
         let tag = String::from_utf8_lossy(&info.name.0).into_owned();
+        if tag.starts_with(INTERNAL_TAG_PREFIX) {
+            continue;
+        }
         match load_manifest(store, info.hash).await {
             Ok((_, meta)) => versions.push(Version {
                 tag,

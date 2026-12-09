@@ -1,32 +1,41 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use iroh_share_core::chunk::Strategy;
 use iroh_share_node::Store;
 use iroh_share_node::publish::{Imported, import};
 
-use super::{fmt_bytes, with_store};
+use super::{Ctx, fmt_bytes, with_store};
 use crate::cli::AddArgs;
 
-pub async fn run(data_dir: &Path, args: AddArgs) -> Result<()> {
-    let imported = with_store(data_dir, |store| async move { add(&store, &args).await }).await?;
+pub async fn run(ctx: &Ctx, args: AddArgs) -> Result<()> {
+    let strategy = args.strategy(&ctx.config)?;
+    let imported = with_store(ctx, |store| async move {
+        add(&store, &args.file, args.tag.as_deref(), strategy).await
+    })
+    .await?;
     report(&imported);
     Ok(())
 }
 
-pub async fn add(store: &Store, args: &AddArgs) -> Result<Imported> {
-    let strategy = args.strategy()?;
-    let tag = match &args.tag {
-        Some(t) => t.clone(),
-        None => args
-            .file
+/// Imports `file` under `tag`, or under its file name.
+pub async fn add(
+    store: &Store,
+    file: &Path,
+    tag: Option<&str>,
+    strategy: Strategy,
+) -> Result<Imported> {
+    let tag = match tag {
+        Some(t) => t.to_string(),
+        None => file
             .file_name()
             .context("file has no name; pass --tag")?
             .to_string_lossy()
             .into_owned(),
     };
-    import(store, &args.file, strategy, &tag)
+    import(store, file, strategy, &tag)
         .await
-        .with_context(|| format!("adding {}", args.file.display()))
+        .with_context(|| format!("adding {}", file.display()))
 }
 
 pub fn report(imported: &Imported) {

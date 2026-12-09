@@ -46,12 +46,16 @@ cargo run -p share-cli -- publish svc-a/release game.pak --watch
 # Subscribers follow the channel ticket it prints, writing each version to out/game.pak
 cargo run -p share-cli -- subscribe <CHANNEL_TICKET> --out-dir out/ \
     --exec 'echo "got #$IROH_SHARE_SEQ at $IROH_SHARE_FILE"'
+
+# As a service: serve, publish and subscribe as listed in <data-dir>/config.toml
+cargo run -p share-cli -- --log-format json daemon
 ```
 
 Peers find each other through n0's public relays and address lookup, keyed by a node ID that is
 stable per data directory (`secret.key`). Anyone holding a ticket, or the node ID and a hash, can
-download from a serving node; access control is planned for later. Only one process can use a
-data directory at a time, so stop `serve` before running `add` against the same store.
+download from a serving node, unless the node's config limits connections to an allowlist of node
+IDs. Only one process can use a data directory at a time, so stop `serve` before running `add`
+against the same store.
 
 Each missing chunk is requested from the providers in a random order, falling back to the next
 when one fails. Chunks received before an interrupted fetch stay in the store, so running the
@@ -75,7 +79,13 @@ make the build reproducible first ([docs/reproducible-archives.md](docs/reproduc
 
 The data directory defaults to the platform data dir (e.g. `~/.local/share/iroh-share` on Linux).
 Override it with `--data-dir` or `IROH_SHARE_DATA_DIR`. Log verbosity: `-v`/`-vv`/`-vvv`, `-q`,
-or `RUST_LOG`.
+or `RUST_LOG`; `--log-format json` logs one JSON object per line.
+
+Settings shared by all commands, such as relays, the allowlist, version retention with garbage
+collection, and chunking defaults, go in `config.toml` in the data directory
+([docs/config.example.toml](docs/config.example.toml)). `iroh-share daemon` runs a node from it as a
+service. [docs/deploy.md](docs/deploy.md) covers configuration, logs and stats, the systemd unit and
+the release binaries, which are static Linux builds attached to each `v*` tag.
 
 ## Development
 
