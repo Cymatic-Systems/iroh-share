@@ -90,7 +90,7 @@ impl Peer {
     }
 
     async fn fetch(&self, source: &Source) -> Result<Fetched, Error> {
-        fetch(&self.store, self.node.endpoint(), source, None, |_| {}).await
+        fetch(&self.store, self.node.endpoint(), source, None, &mut |_| {}).await
     }
 
     async fn exported(&self, dir: &Path, root: Hash) -> Vec<u8> {
@@ -164,7 +164,7 @@ async fn second_version_fetches_only_new_chunks() {
         fetcher.node.endpoint(),
         &source,
         None,
-        |p| progress.push(p),
+        &mut |p| progress.push(p),
     )
     .await
     .unwrap();

@@ -54,20 +54,26 @@ async fn fetch_and_export(
     args: &FetchArgs,
 ) -> Result<Fetched> {
     let bar = ProgressBar::hidden();
-    let fetched = fetch(store, endpoint, source, args.tag.as_deref(), |p| match p {
-        FetchProgress::Started { bytes, .. } if bytes > 0 => {
-            bar.set_style(
+    let fetched = fetch(
+        store,
+        endpoint,
+        source,
+        args.tag.as_deref(),
+        &mut |p| match p {
+            FetchProgress::Started { bytes, .. } if bytes > 0 => {
+                bar.set_style(
                 ProgressStyle::with_template(
                     "{bar:30} {binary_bytes}/{binary_total_bytes} {binary_bytes_per_sec} eta {eta}",
                 )
                 .expect("valid template"),
             );
-            bar.set_length(bytes);
-            bar.set_draw_target(ProgressDrawTarget::stderr());
-        }
-        FetchProgress::Started { .. } => {}
-        FetchProgress::Received(n) => bar.set_position(n),
-    })
+                bar.set_length(bytes);
+                bar.set_draw_target(ProgressDrawTarget::stderr());
+            }
+            FetchProgress::Started { .. } => {}
+            FetchProgress::Received(n) => bar.set_position(n),
+        },
+    )
     .await;
     bar.finish_and_clear();
     let fetched = fetched.context("fetching")?;

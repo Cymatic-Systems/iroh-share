@@ -49,7 +49,12 @@ fn parse_key(path: &Path, bytes: &[u8]) -> Result<SecretKey> {
 }
 
 /// An endpoint with n0's relays and address lookup, so peers can be dialed by node ID.
-pub async fn bind_endpoint(secret_key: SecretKey) -> Result<Endpoint> {
+#[inline(never)]
+pub fn bind_endpoint(secret_key: SecretKey) -> crate::BoxFuture<'static, Result<Endpoint>> {
+    Box::pin(bind_endpoint_impl(secret_key))
+}
+
+async fn bind_endpoint_impl(secret_key: SecretKey) -> Result<Endpoint> {
     Ok(Endpoint::builder(presets::N0)
         .secret_key(secret_key)
         .bind()
@@ -99,7 +104,12 @@ impl Node {
     }
 
     /// Waits for a relay connection, without which tickets only carry direct addresses.
-    pub async fn wait_online(&self, timeout: Duration) -> bool {
+    #[inline(never)]
+    pub fn wait_online<'a>(&'a self, timeout: Duration) -> crate::BoxFuture<'a, bool> {
+        Box::pin(self.wait_online_impl(timeout))
+    }
+
+    async fn wait_online_impl(&self, timeout: Duration) -> bool {
         tokio::time::timeout(timeout, self.endpoint().online())
             .await
             .is_ok()
@@ -110,7 +120,12 @@ impl Node {
     }
 
     /// Stops accepting connections and closes the endpoint. The store stays open.
-    pub async fn shutdown(&self) -> Result<()> {
+    #[inline(never)]
+    pub fn shutdown<'a>(&'a self) -> crate::BoxFuture<'a, Result<()>> {
+        Box::pin(self.shutdown_impl())
+    }
+
+    async fn shutdown_impl(&self) -> Result<()> {
         self.router
             .shutdown()
             .await

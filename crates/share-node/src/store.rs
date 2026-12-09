@@ -7,7 +7,12 @@ use n0_future::StreamExt;
 
 use crate::{Error, FsStore, Hash, Result, Store};
 
-pub async fn open_store(data_dir: &Path) -> Result<FsStore> {
+#[inline(never)]
+pub fn open_store<'a>(data_dir: &'a Path) -> crate::BoxFuture<'a, Result<FsStore>> {
+    Box::pin(open_store_impl(data_dir))
+}
+
+async fn open_store_impl(data_dir: &Path) -> Result<FsStore> {
     let dir = data_dir.join("blobs");
     tokio::fs::create_dir_all(&dir).await?;
     FsStore::load(&dir).await.map_err(|e| Error::Open {
@@ -24,7 +29,15 @@ pub struct Version {
 }
 
 /// Reads a version's root `HashSeq` and its manifest. Chunks are not checked.
-pub async fn load_manifest(store: &Store, root: Hash) -> Result<(HashSeq, ManifestMeta)> {
+#[inline(never)]
+pub fn load_manifest<'a>(
+    store: &'a Store,
+    root: Hash,
+) -> crate::BoxFuture<'a, Result<(HashSeq, ManifestMeta)>> {
+    Box::pin(load_manifest_impl(store, root))
+}
+
+async fn load_manifest_impl(store: &Store, root: Hash) -> Result<(HashSeq, ManifestMeta)> {
     let seq =
         HashSeq::try_from(store.get_bytes(root).await?).map_err(|_| Error::NotAVersion(root))?;
     let meta_hash = seq.get(0).ok_or(Error::NotAVersion(root))?;
@@ -40,7 +53,12 @@ pub async fn load_manifest(store: &Store, root: Hash) -> Result<(HashSeq, Manife
 }
 
 /// A tag name takes precedence over a hash with the same spelling.
-pub async fn resolve(store: &Store, reference: &str) -> Result<Hash> {
+#[inline(never)]
+pub fn resolve<'a>(store: &'a Store, reference: &'a str) -> crate::BoxFuture<'a, Result<Hash>> {
+    Box::pin(resolve_impl(store, reference))
+}
+
+async fn resolve_impl(store: &Store, reference: &str) -> Result<Hash> {
     if let Some(info) = store.tags().get(reference).await? {
         if info.format != BlobFormat::HashSeq {
             return Err(Error::NotAVersion(info.hash));
@@ -52,7 +70,12 @@ pub async fn resolve(store: &Store, reference: &str) -> Result<Hash> {
         .map_err(|_| Error::NotFound(reference.to_string()))
 }
 
-pub async fn list_versions(store: &Store) -> Result<Vec<Version>> {
+#[inline(never)]
+pub fn list_versions<'a>(store: &'a Store) -> crate::BoxFuture<'a, Result<Vec<Version>>> {
+    Box::pin(list_versions_impl(store))
+}
+
+async fn list_versions_impl(store: &Store) -> Result<Vec<Version>> {
     let mut tags = store.tags().list_hash_seq().await?;
     let mut versions = Vec::new();
     while let Some(info) = tags.next().await {

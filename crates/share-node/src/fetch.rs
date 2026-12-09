@@ -105,12 +105,23 @@ pub struct Served {
 /// Downloads the version described by `source` into `store`, requesting only the chunks it
 /// lacks, spread across the providers, and points `tag` (default: the manifest's file name)
 /// at it. Chunks received before a failure stay in the store, so fetching again resumes.
-pub async fn fetch(
+#[inline(never)]
+pub fn fetch<'a>(
+    store: &'a Store,
+    endpoint: &'a Endpoint,
+    source: &'a Source,
+    tag: Option<&'a str>,
+    on_progress: &'a mut (dyn FnMut(FetchProgress) + Send),
+) -> crate::BoxFuture<'a, Result<Fetched>> {
+    Box::pin(fetch_impl(store, endpoint, source, tag, on_progress))
+}
+
+async fn fetch_impl(
     store: &Store,
     endpoint: &Endpoint,
     source: &Source,
     tag: Option<&str>,
-    mut on_progress: impl FnMut(FetchProgress),
+    on_progress: &mut (dyn FnMut(FetchProgress) + Send),
 ) -> Result<Fetched> {
     let root = source.root;
     let content = HashAndFormat::hash_seq(root);
@@ -158,14 +169,8 @@ pub async fn fetch(
         bytes: fetched.fetched_bytes,
     });
     if !missing.is_empty() {
-        (fetched.served, fetched.unreachable) = download_chunks(
-            endpoint,
-            &downloader,
-            &missing,
-            &providers,
-            &mut on_progress,
-        )
-        .await?;
+        (fetched.served, fetched.unreachable) =
+            download_chunks(endpoint, &downloader, &missing, &providers, on_progress).await?;
         for s in &mut fetched.served {
             s.paths = active_paths(endpoint, s.provider).await;
         }
@@ -191,7 +196,7 @@ async fn download_chunks(
     downloader: &Downloader,
     missing: &HashMap<Hash, u32>,
     providers: &[EndpointId],
-    on_progress: &mut impl FnMut(FetchProgress),
+    on_progress: &mut (dyn FnMut(FetchProgress) + Send),
 ) -> Result<(Vec<Served>, Vec<EndpointId>)> {
     let mut checks: FuturesUnordered<_> = providers
         .iter()
@@ -211,8 +216,10 @@ async fn download_chunks(
         done: checks_done,
     });
 
-    let mut results = n0_future::stream::iter(missing.iter())
-        .map(|(&hash, &len)| {
+    // Owned items: a closure over borrowed ones makes the future fail `Send` (rust#102211).
+    let missing: Vec<(Hash, u32)> = missing.iter().map(|(&h, &l)| (h, l)).collect();
+    let mut results = n0_future::stream::iter(missing)
+        .map(|(hash, len)| {
             let request = DownloadRequest::new(hash, Reachable(rx.clone()), SplitStrategy::None);
             let download = downloader.download_with_opts(request);
             async move { (len, download_chunk(download, hash).await) }
@@ -360,7 +367,16 @@ async fn count_reuse(
 
 /// Reassembles a version into `out`. The file only appears once its length and whole-file
 /// hash match the manifest; on failure nothing is left behind.
-pub async fn export(store: &Store, root: Hash, out: &Path) -> Result<ManifestMeta> {
+#[inline(never)]
+pub fn export<'a>(
+    store: &'a Store,
+    root: Hash,
+    out: &'a Path,
+) -> crate::BoxFuture<'a, Result<ManifestMeta>> {
+    Box::pin(export_impl(store, root, out))
+}
+
+async fn export_impl(store: &Store, root: Hash, out: &Path) -> Result<ManifestMeta> {
     let (seq, meta) = load_manifest(store, root).await?;
     let dir = match out.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,

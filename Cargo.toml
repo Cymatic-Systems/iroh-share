@@ -48,6 +48,15 @@ zip = { version = "9.9", default-features = false, features = ["deflate"] }
 testcontainers = "0.27"
 rand = "0.10"
 
+# Release rebuilds re-optimize only what changed (a one-line edit: ~45 s instead of ~8 min).
+# Incremental code is slightly less optimized, so build shipped binaries with `--profile dist`.
+[profile.release]
+incremental = true
+
+[profile.dist]
+inherits = "release"
+incremental = false
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 

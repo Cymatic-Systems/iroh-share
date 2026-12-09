@@ -83,6 +83,8 @@ or `RUST_LOG`.
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+# Release builds are incremental for quick rebuilds; build binaries you ship with the dist profile
+cargo build --profile dist -p share-cli         # -> target/dist/iroh-share
 # Peer transfer and channels between containers via n0's public relays (needs Docker + internet).
 # Logs every command and its output, ending with a summary; also saved to target/tmp/containers-*.log.
 # RUST_LOG (e.g. RUST_LOG=iroh_share=debug,iroh=info) is passed through to the containers.

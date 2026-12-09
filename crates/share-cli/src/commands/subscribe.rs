@@ -67,9 +67,15 @@ async fn update(
 ) -> Result<()> {
     println!("== #{} {}", a.seq(), a.announcement.name);
     let tag = version_tag(sub.channel(), a.seq());
-    let fetched = fetch(store, node.endpoint(), &sub.source(a), Some(&tag), |_| {})
-        .await
-        .context("fetching")?;
+    let fetched = fetch(
+        store,
+        node.endpoint(),
+        &sub.source(a),
+        Some(&tag),
+        &mut |_| {},
+    )
+    .await
+    .context("fetching")?;
     let out = target_path(Some(&args.out_dir), &fetched.meta)?;
     export(store, fetched.root, &out)
         .await
