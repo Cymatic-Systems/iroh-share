@@ -1,0 +1,53 @@
+# systemd unit for `iroh-share daemon`. See docs/deploy.md.
+#
+#   useradd --system --home-dir /var/lib/iroh-share --shell /usr/sbin/nologin iroh-share
+#   cp iroh-share /usr/local/bin/ && cp iroh-share.service /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now iroh-share
+#
+# The config is /var/lib/iroh-share/config.toml.
+
+[Unit]
+Description=iroh-share daemon
+Documentation=https://github.com/Cymatic-Systems/iroh-share/blob/main/docs/deploy.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=iroh-share
+Group=iroh-share
+Environment=IROH_SHARE_DATA_DIR=/var/lib/iroh-share
+ExecStart=/usr/local/bin/iroh-share --log-format json daemon
+# SIGTERM shuts down cleanly. A failed channel exits non-zero, so systemd restarts the daemon.
+KillSignal=SIGTERM
+TimeoutStopSec=30s
+Restart=on-failure
+RestartSec=5s
+
+StateDirectory=iroh-share
+StateDirectoryMode=0700
+# Everything else is read-only. Add each [[subscribe]] out_dir here, and anything the hooks
+# write to; the "-" skips paths that don't exist yet.
+ReadWritePaths=-/srv/svc-a
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
