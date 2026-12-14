@@ -1,12 +1,15 @@
 //! Core, network-free building blocks for iroh-share.
 //!
-//! - [`chunk`]: content-defined chunking (FastCDC) and fixed-size chunking for comparison.
+//! - [`chunk`]: content-defined chunking (FastCDC), its zip-aware variant, and fixed-size
+//!   chunking for comparison.
+//! - [`archive`]: where the entries of a zip archive start, for zip-aware chunking.
 //! - [`manifest`]: the per-version metadata blob stored as the first child of a version's
 //!   `HashSeq`.
 //! - [`analyze`]: dedup/overlap analysis between two file versions (port of the research spike).
 //! - [`channel`]: the payloads of version channels (announcements, provider hints).
 
 pub mod analyze;
+pub mod archive;
 pub mod channel;
 pub mod chunk;
 pub mod manifest;
@@ -28,5 +31,18 @@ pub(crate) mod testutil {
         }
         out.truncate(len);
         out
+    }
+
+    pub fn zip_archive(
+        entries: &[(&str, &[u8])],
+        options: zip::write::SimpleFileOptions,
+    ) -> Vec<u8> {
+        use std::io::Write;
+        let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, data) in entries {
+            w.start_file(*name, options).unwrap();
+            w.write_all(data).unwrap();
+        }
+        w.finish().unwrap().into_inner()
     }
 }

@@ -28,5 +28,8 @@ tokio.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+zip.workspace = true
+
 [lints]
 workspace = true

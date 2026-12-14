@@ -13,7 +13,7 @@ Peers fetch only the chunks they don't already have, verified as they stream.
 
 | Crate | Purpose |
 |---|---|
-| `crates/share-core` (`iroh_share_core`) | Chunking, manifest format, dedup analysis. No networking. |
+| `crates/share-core` (`iroh_share_core`) | Chunking (incl. zip-aware), manifest format, dedup analysis. No networking. |
 | `crates/share-node` (`iroh_share_node`) | iroh endpoint, blob store, publish/fetch, channels. |
 | `crates/share-cli` (`iroh-share` binary) | Command-line interface. |
 
@@ -24,11 +24,12 @@ cargo build
 cargo run -p share-cli -- info
 cargo run -p share-cli -- --help
 
-# How much of NEW must a peer holding OLD fetch? (fixed vs CDC chunking)
-cargo run -p share-cli -- analyze OLD NEW [--cdc 16k --cdc 4k --fixed 16k] [--json]
+# How much of NEW must a peer holding OLD fetch? (fixed vs CDC vs zip-aware chunking)
+cargo run -p share-cli -- analyze OLD NEW [--cdc 16k --cdc 4k --fixed 16k --zip 16k] [--json]
 
 # Local store: chunk a file in as a version, list versions, reassemble one
 cargo run -p share-cli -- add game.pak --tag v1
+cargo run -p share-cli -- add app.jar --zip       # cut at zip entries; also for share/publish
 cargo run -p share-cli -- list
 cargo run -p share-cli -- export v1 out/        # tag or root hash; --force to overwrite
 
@@ -68,7 +69,9 @@ through `sh -c` with `IROH_SHARE_CHANNEL`, `IROH_SHARE_SEQ`, `IROH_SHARE_ROOT` a
 `IROH_SHARE_FILE` set. Channel history is kept under `channels/` in the data directory, so a
 restarted publisher continues the sequence.
 
-Measurements so far are in [docs/results.md](docs/results.md).
+Measurements so far are in [docs/results.md](docs/results.md). For JARs and other zip archives,
+make the build reproducible first ([docs/reproducible-archives.md](docs/reproducible-archives.md));
+`--zip` helps when per-entry timestamps still change every build.
 
 The data directory defaults to the platform data dir (e.g. `~/.local/share/iroh-share` on Linux).
 Override it with `--data-dir` or `IROH_SHARE_DATA_DIR`. Log verbosity: `-v`/`-vv`/`-vvv`, `-q`,

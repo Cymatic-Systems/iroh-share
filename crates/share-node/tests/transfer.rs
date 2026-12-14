@@ -1,5 +1,6 @@
 //! Nodes on loopback, no relay or address lookup.
 
+use std::io::Cursor;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -167,7 +168,7 @@ async fn second_version_fetches_only_new_chunks() {
     )
     .await
     .unwrap();
-    let predicted = compare(&v1[..], &v2[..], CDC_4K).unwrap();
+    let predicted = compare(Cursor::new(&v1), Cursor::new(&v2), CDC_4K).unwrap();
     assert_eq!(second.fetched_bytes, predicted.bytes_needed);
     assert_eq!(second.fetched_chunks, predicted.missing_distinct_chunks);
     assert_eq!(total_served(&second), second.fetched_chunks);
@@ -365,7 +366,7 @@ async fn unsupported_manifest_fails_before_chunks() {
     let strategy = Strategy::Fixed { size: 10_000 };
     let mut builder = ManifestBuilder::new("f", strategy);
     let mut hashes = Vec::new();
-    for c in chunks(&data[..], strategy).unwrap() {
+    for c in chunks(Cursor::new(&data), strategy).unwrap() {
         let c = c.unwrap();
         builder.push(&c);
         hashes.push(provider.store.add_bytes(c.data).await.unwrap().hash);

@@ -91,18 +91,19 @@ fn print_table(args: &AnalyzeArgs, results: &[Overlap]) {
         println!();
     }
     println!(
-        "{:<16} {:>8} {:>8} {:>8} {:>12} {:>8}",
-        "strategy", "chunks", "reused", "missing", "to fetch", "fetch %"
+        "{:<16} {:>8} {:>8} {:>8} {:>12} {:>8} {:>12}",
+        "strategy", "chunks", "reused", "missing", "to fetch", "fetch %", "+ manifest"
     );
     for o in results {
         println!(
-            "{:<16} {:>8} {:>8} {:>8} {:>12} {:>7.1}%",
+            "{:<16} {:>8} {:>8} {:>8} {:>12} {:>7.1}% {:>12}",
             o.strategy.to_string(),
             o.new.chunks,
             o.reused_chunks,
             o.missing_distinct_chunks,
             fmt_bytes(o.bytes_needed),
-            o.needed_pct()
+            o.needed_pct(),
+            fmt_bytes(o.manifest_bytes)
         );
     }
 }
