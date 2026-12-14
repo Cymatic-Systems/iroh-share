@@ -2,16 +2,21 @@
 
 use tracing_subscriber::EnvFilter;
 
+use crate::cli::LogFormat;
+
 const OUR_CRATES: [&str; 3] = ["iroh_share", "iroh_share_core", "iroh_share_node"];
 
 /// Initialise the global subscriber. If `RUST_LOG` is set, it replaces the `-v`/`-q` levels.
-pub fn init(verbose: u8, quiet: bool) {
+pub fn init(verbose: u8, quiet: bool, format: LogFormat) {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new(default_directives(verbose, quiet)));
-    tracing_subscriber::fmt()
+    let builder = tracing_subscriber::fmt()
         .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .init();
+        .with_writer(std::io::stderr);
+    match format {
+        LogFormat::Text => builder.init(),
+        LogFormat::Json => builder.json().flatten_event(true).init(),
+    }
 }
 
 /// Dependencies stay quiet, because iroh warns about routine network conditions, while our own

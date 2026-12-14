@@ -7,9 +7,12 @@ use iroh_blobs::hashseq::HashSeq;
 use iroh_blobs::{BlobFormat, HashAndFormat};
 use iroh_share_core::chunk::{ChunkerConfig, Strategy};
 use iroh_share_core::manifest::ManifestBuilder;
+use iroh_share_node::channel::{prune_versions, version_tag};
 use iroh_share_node::fetch::{export, target_path};
 use iroh_share_node::publish::import;
-use iroh_share_node::store::{list_versions, load_manifest, open_store, resolve};
+use iroh_share_node::store::{
+    StoreOptions, list_versions, load_manifest, open_store, open_store_with, resolve,
+};
 use iroh_share_node::{Error, Hash, MemStore};
 
 fn random_bytes(seed: u64, len: usize) -> Vec<u8> {
@@ -100,6 +103,89 @@ async fn zip_chunking_reuses_entries_across_rebuilds() {
     let out = dir.path().join("out.jar");
     export(&store, second.root, &out).await.unwrap();
     assert_eq!(std::fs::read(&out).unwrap(), v2);
+}
+
+#[tokio::test]
+async fn prune_keeps_the_newest_versions() {
+    let store = MemStore::new();
+    let root = store
+        .add_bytes_with_opts((vec![0u8; 32], BlobFormat::HashSeq))
+        .await
+        .unwrap()
+        .hash;
+    let content = HashAndFormat::hash_seq(root);
+    // `c@1@2` belongs to channel `c@1`, and `c@x` isn't a version tag.
+    for tag in ["c", "c@1", "c@2", "c@10", "c@3", "c@1@2", "c@x"] {
+        store.tags().set(tag, content).await.unwrap();
+    }
+    assert_eq!(prune_versions(&store, "c", 2).await.unwrap(), [1, 2]);
+    assert!(prune_versions(&store, "c", 2).await.unwrap().is_empty());
+    let mut left = Vec::new();
+    let mut tags = store.tags().list().await.unwrap();
+    while let Some(t) = n0_future::StreamExt::next(&mut tags).await {
+        left.push(String::from_utf8(t.unwrap().name.0.to_vec()).unwrap());
+    }
+    left.retain(|t| t.starts_with('c'));
+    left.sort();
+    assert_eq!(left, ["c", "c@10", "c@1@2", "c@3", "c@x"]);
+}
+
+#[tokio::test]
+async fn gc_reclaims_only_chunks_of_pruned_versions() {
+    let dir = tempfile::tempdir().unwrap();
+    let opts = StoreOptions {
+        gc_interval: Some(std::time::Duration::from_millis(50)),
+    };
+    let store = open_store_with(&dir.path().join("data"), opts)
+        .await
+        .unwrap();
+    let v1 = random_bytes(11, 200 * 1024);
+    let mut v2 = v1.clone();
+    v2.splice(50_000..50_000, random_bytes(12, 10_000));
+    let r1 = import(
+        &store,
+        &write(dir.path(), "v1", &v1),
+        CDC_4K,
+        &version_tag("c", 1),
+    )
+    .await
+    .unwrap()
+    .root;
+    let r2 = import(
+        &store,
+        &write(dir.path(), "v2", &v2),
+        CDC_4K,
+        &version_tag("c", 2),
+    )
+    .await
+    .unwrap()
+    .root;
+    let (seq1, _) = load_manifest(&store, r1).await.unwrap();
+    let (seq2, _) = load_manifest(&store, r2).await.unwrap();
+    let kept: std::collections::HashSet<Hash> = seq2.iter().collect();
+    let only_v1: Vec<Hash> = seq1.iter().filter(|h| !kept.contains(h)).collect();
+    assert!(!only_v1.is_empty());
+
+    assert_eq!(prune_versions(&store, "c", 1).await.unwrap(), [1]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let mut gone = true;
+        for h in &only_v1 {
+            gone &= !store.has(*h).await.unwrap();
+        }
+        if gone {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "v1's chunks were never collected"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let out = dir.path().join("out");
+    export(&store, r2, &out).await.unwrap();
+    assert_eq!(std::fs::read(&out).unwrap(), v2);
+    store.shutdown().await.unwrap();
 }
 
 #[tokio::test]

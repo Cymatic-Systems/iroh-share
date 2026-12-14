@@ -103,7 +103,7 @@ impl Peer {
             self.node.endpoint(),
             &sub.source(&a),
             Some(&tag),
-            |_| {},
+            &mut |_| {},
         )
         .await
         .unwrap();

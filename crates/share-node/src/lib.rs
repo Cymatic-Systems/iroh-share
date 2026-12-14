@@ -17,6 +17,11 @@ use iroh_share_core::manifest::ManifestError;
 
 pub const BLOBS_ALPN: &[u8] = iroh_blobs::ALPN;
 
+/// What this crate's public async functions return. Release builds compile async and generic
+/// code in every crate that uses it, so without the box each dependent crate would compile
+/// these functions, and the iroh internals they await, all over again.
+pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 #[derive(Debug, thiserror::Error)]

@@ -2,8 +2,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use clap::{ArgAction, Args, Parser, Subcommand};
+use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use iroh_share_core::chunk::{ChunkerConfig, KIB, Strategy};
+
+use crate::config::Config;
 use iroh_share_node::channel::ChannelTicket;
 use iroh_share_node::{BlobTicket, EndpointAddr, EndpointId};
 
@@ -22,6 +24,20 @@ pub struct Cli {
     /// Only log errors.
     #[arg(short, long, global = true)]
     pub quiet: bool,
+
+    /// Log as plain text or as one JSON object per line.
+    #[arg(
+        long,
+        global = true,
+        env = "IROH_SHARE_LOG_FORMAT",
+        value_enum,
+        default_value_t = LogFormat::Text
+    )]
+    pub log_format: LogFormat,
+
+    /// Config file. Defaults to config.toml in the data directory, if it exists.
+    #[arg(long, global = true, env = "IROH_SHARE_CONFIG", value_name = "FILE")]
+    pub config: Option<PathBuf>,
 
     #[command(subcommand)]
     pub command: Command,
@@ -49,6 +65,14 @@ pub enum Command {
     Publish(PublishArgs),
     /// Follow a channel: fetch each new version into a directory, optionally running a command.
     Subscribe(SubscribeArgs),
+    /// Run as a service: serve the store, and publish and follow the channels in config.toml.
+    Daemon,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum LogFormat {
+    Text,
+    Json,
 }
 
 #[derive(Debug, Args)]
@@ -59,9 +83,9 @@ pub struct AddArgs {
     #[arg(long)]
     pub tag: Option<String>,
 
-    /// CDC average chunk size (e.g. 16k).
-    #[arg(long = "cdc", value_name = "AVG", value_parser = parse_size, default_value = "16k")]
-    pub cdc: u32,
+    /// CDC average chunk size (e.g. 16k). Default: [chunking] cdc in config.toml, or 16k.
+    #[arg(long = "cdc", value_name = "AVG", value_parser = parse_size)]
+    pub cdc: Option<u32>,
 
     /// Also cut chunks where zip entries start (JAR, APK, zip), so entries whose bytes are
     /// unchanged are reused even if their timestamps changed. Other files chunk as usual.
@@ -70,16 +94,8 @@ pub struct AddArgs {
 }
 
 impl AddArgs {
-    pub fn strategy(&self) -> Result<Strategy> {
-        let cfg = ChunkerConfig::with_avg(self.cdc);
-        let s = if self.zip {
-            Strategy::Zip(cfg)
-        } else {
-            Strategy::Cdc(cfg)
-        };
-        s.validate()
-            .with_context(|| format!("unsupported strategy: {s}"))?;
-        Ok(s)
+    pub fn strategy(&self, config: &Config) -> Result<Strategy> {
+        config.strategy(self.cdc, self.zip.then_some(true))
     }
 }
 
@@ -139,9 +155,9 @@ pub struct PublishArgs {
     #[arg(long, value_name = "DURATION", value_parser = parse_duration, default_value = "1s")]
     pub poll: Duration,
 
-    /// CDC average chunk size (e.g. 16k).
-    #[arg(long = "cdc", value_name = "AVG", value_parser = parse_size, default_value = "16k")]
-    pub cdc: u32,
+    /// CDC average chunk size (e.g. 16k). Default: [chunking] cdc in config.toml, or 16k.
+    #[arg(long = "cdc", value_name = "AVG", value_parser = parse_size)]
+    pub cdc: Option<u32>,
 
     /// Also cut chunks where zip entries start; see `add --zip`.
     #[arg(long)]
@@ -149,13 +165,8 @@ pub struct PublishArgs {
 }
 
 impl PublishArgs {
-    pub fn add_args(&self) -> AddArgs {
-        AddArgs {
-            file: self.file.clone(),
-            tag: Some(self.channel.clone()),
-            cdc: self.cdc,
-            zip: self.zip,
-        }
+    pub fn strategy(&self, config: &Config) -> Result<Strategy> {
+        config.strategy(self.cdc, self.zip.then_some(true))
     }
 }
 
@@ -257,17 +268,18 @@ fn parse_provider(s: &str) -> Result<EndpointAddr, String> {
         .map_err(|_| format!("{s:?} is neither a node ID nor a ticket"))
 }
 
-fn parse_duration(s: &str) -> Result<Duration, String> {
+pub(crate) fn parse_duration(s: &str) -> Result<Duration, String> {
     let s = s.trim();
     let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
     let (num, unit) = s.split_at(split);
     let num: u64 = num
         .parse()
-        .map_err(|_| format!("invalid duration {s:?}: expected e.g. 500ms, 30s or 2m"))?;
+        .map_err(|_| format!("invalid duration {s:?}: expected e.g. 500ms, 30s, 2m or 1h"))?;
     match unit {
         "ms" => Ok(Duration::from_millis(num)),
         "" | "s" => Ok(Duration::from_secs(num)),
         "m" => Ok(Duration::from_secs(num * 60)),
+        "h" => Ok(Duration::from_secs(num * 3600)),
         other => Err(format!("unknown duration unit {other:?} in {s:?}")),
     }
     .and_then(|d| {
@@ -279,7 +291,7 @@ fn parse_duration(s: &str) -> Result<Duration, String> {
     })
 }
 
-fn parse_size(s: &str) -> Result<u32, String> {
+pub(crate) fn parse_size(s: &str) -> Result<u32, String> {
     let s = s.trim();
     let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
     let (num, unit) = s.split_at(split);
@@ -362,7 +374,8 @@ mod tests {
         assert_eq!(parse_duration("30s"), Ok(Duration::from_secs(30)));
         assert_eq!(parse_duration("2"), Ok(Duration::from_secs(2)));
         assert_eq!(parse_duration("2m"), Ok(Duration::from_secs(120)));
-        for bad in ["", "0s", "s", "1h", "-1s", "1.5s"] {
+        assert_eq!(parse_duration("1h"), Ok(Duration::from_secs(3600)));
+        for bad in ["", "0s", "s", "1d", "-1s", "1.5s"] {
             assert!(parse_duration(bad).is_err(), "{bad:?}");
         }
     }
@@ -396,8 +409,8 @@ mod tests {
     #[test]
     fn zip_flag_picks_zip_aware_chunking() {
         let strategy = |argv: &[&str]| match Cli::try_parse_from(argv).unwrap().command {
-            Command::Add(a) => a.strategy().unwrap(),
-            Command::Publish(p) => p.add_args().strategy().unwrap(),
+            Command::Add(a) => a.strategy(&Config::default()).unwrap(),
+            Command::Publish(p) => p.strategy(&Config::default()).unwrap(),
             other => panic!("unexpected {other:?}"),
         };
         let cfg = |avg| ChunkerConfig::with_avg(avg);
@@ -412,6 +425,20 @@ mod tests {
         assert_eq!(
             strategy(&["iroh-share", "publish", "c", "f", "--zip"]),
             Strategy::Zip(cfg(16 * KIB))
+        );
+
+        let config = Config::parse("[chunking]\ncdc = \"4k\"\nzip = true").unwrap();
+        let add = |argv: &[&str]| match Cli::try_parse_from(argv).unwrap().command {
+            Command::Add(a) => a.strategy(&config).unwrap(),
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(
+            add(&["iroh-share", "add", "f"]),
+            Strategy::Zip(cfg(4 * KIB))
+        );
+        assert_eq!(
+            add(&["iroh-share", "add", "f", "--cdc", "8k"]),
+            Strategy::Zip(cfg(8 * KIB))
         );
     }
 

@@ -1,0 +1,47 @@
+# iroh-share configuration. Lives at <data-dir>/config.toml, or pass --config PATH.
+# Every section is optional; command-line flags override these settings.
+
+[node]
+# "default" uses n0's public relays, so peers behind NAT can reach each other.
+# "disabled" needs peers to reach each other directly.
+relay = "default"
+
+[access]
+# Node IDs allowed to connect, for downloads, channel gossip and history pulls.
+# Empty (or left out) lets anyone with a ticket connect. Subscribers that should
+# fetch from each other must list each other too. `iroh-share info` prints a node's ID.
+allow = [
+    "ae5eb554dae0a62cf78b37ebd840811cf4ba93c1ceea314974d4a9251ee1f18d",
+]
+
+[retention]
+# Versions kept per channel (published or subscribed). Left out keeps every version.
+keep = 3
+# How often to delete chunks that no kept version uses. Only runs when `keep` is set.
+gc_interval = "1h"
+
+[chunking]
+# Defaults for add, share and publish.
+cdc = "16k"
+# Cut chunks at zip entries (JAR, APK, zip); see docs/results.md.
+zip = false
+
+[stats]
+# How often `daemon` logs a line of counters.
+interval = "60s"
+
+# `daemon` publishes each file as a channel and re-publishes it when it changes.
+[[publish]]
+channel = "svc-a/release"
+file = "/build/out/app.jar"
+zip = true
+poll = "1s"
+
+# `daemon` follows each channel, writing every new version into out_dir.
+[[subscribe]]
+ticket = "<CHANNEL_TICKET>"
+out_dir = "/srv/svc-a"
+# Runs after each version is written, with IROH_SHARE_CHANNEL, IROH_SHARE_SEQ,
+# IROH_SHARE_ROOT and IROH_SHARE_FILE set. Runs as the daemon's user; see docs/deploy.md.
+exec = "/usr/local/bin/deploy-svc-a"
+pull_interval = "30s"

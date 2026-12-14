@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use crate::fetch::Source;
 use crate::node::Node;
 use crate::publish::Imported;
-use crate::{Error, Hash, Result};
+use crate::{Error, Hash, Result, Store};
 
 pub const CHANNEL_ALPN: &[u8] = b"/iroh-share/channel/0";
 
@@ -438,15 +438,26 @@ impl ProtocolHandler for PullProtocol {
 
 /// Asks `provider` for up to `limit` of the newest announcements of `channel`, keeping only
 /// those validly signed by one of `publishers`, and for the peers it knows hold a version.
-pub async fn pull(
+#[inline(never)]
+pub fn pull<'a>(
+    endpoint: &'a Endpoint,
+    provider: EndpointAddr,
+    channel: &'a str,
+    publishers: &'a [EndpointId],
+    limit: u32,
+) -> crate::BoxFuture<'a, Result<Pulled>> {
+    Box::pin(pull_impl(endpoint, provider, channel, publishers, limit))
+}
+
+async fn pull_impl(
     endpoint: &Endpoint,
-    provider: impl Into<EndpointAddr>,
+    provider: EndpointAddr,
     channel: &str,
     publishers: &[EndpointId],
     limit: u32,
 ) -> Result<Pulled> {
     let conn = endpoint
-        .connect(provider.into(), CHANNEL_ALPN)
+        .connect(provider, CHANNEL_ALPN)
         .await
         .map_err(net)?;
     let result = async {
@@ -521,7 +532,16 @@ pub struct Publisher {
 }
 
 impl Publisher {
-    pub async fn new(node: &Node, key: SecretKey, channel: &str) -> Result<Self> {
+    #[inline(never)]
+    pub fn new<'a>(
+        node: &'a Node,
+        key: SecretKey,
+        channel: &'a str,
+    ) -> crate::BoxFuture<'a, Result<Self>> {
+        Box::pin(Self::new_impl(node, key, channel))
+    }
+
+    async fn new_impl(node: &Node, key: SecretKey, channel: &str) -> Result<Self> {
         channel::validate_name(channel)?;
         if key.public() != node.endpoint().id() {
             return Err(Error::Channel("the key must be the node's own key".into()));
@@ -559,7 +579,15 @@ impl Publisher {
     }
 
     /// Announces `imported` as the next version, unless it is already the latest.
-    pub async fn publish(&self, imported: &Imported) -> Result<Option<Announced>> {
+    #[inline(never)]
+    pub fn publish<'a>(
+        &'a self,
+        imported: &'a Imported,
+    ) -> crate::BoxFuture<'a, Result<Option<Announced>>> {
+        Box::pin(self.publish_impl(imported))
+    }
+
+    async fn publish_impl(&self, imported: &Imported) -> Result<Option<Announced>> {
         let latest = self.latest();
         if latest.as_ref().is_some_and(|l| l.root() == imported.root) {
             return Ok(None);
@@ -592,6 +620,40 @@ impl Publisher {
 /// `<channel>@<seq>` for each one.
 pub fn version_tag(channel: &str, seq: u64) -> String {
     format!("{channel}@{seq}")
+}
+
+/// Deletes the version tags of all but the newest `keep` versions of `channel` in `store`, so
+/// garbage collection can reclaim the chunks only they use. The `<channel>` tag stays on the
+/// latest version. Returns the sequence numbers whose tags were deleted, oldest first.
+#[inline(never)]
+pub fn prune_versions<'a>(
+    store: &'a Store,
+    channel: &'a str,
+    keep: usize,
+) -> crate::BoxFuture<'a, Result<Vec<u64>>> {
+    Box::pin(prune_versions_impl(store, channel, keep))
+}
+
+async fn prune_versions_impl(store: &Store, channel: &str, keep: usize) -> Result<Vec<u64>> {
+    let prefix = format!("{channel}@");
+    let mut tags = store.tags().list_prefix(prefix.as_bytes()).await?;
+    let mut seqs = Vec::new();
+    while let Some(info) = tags.next().await {
+        let info = info?;
+        // Another channel's tags can share the prefix (`a@1@2` for channel `a@1`).
+        let seq = std::str::from_utf8(&info.name.0)
+            .ok()
+            .and_then(|name| name.strip_prefix(&prefix))
+            .and_then(|s| s.parse::<u64>().ok());
+        seqs.extend(seq);
+    }
+    seqs.sort_unstable();
+    let excess = seqs.len().saturating_sub(keep);
+    let pruned = seqs[..excess].to_vec();
+    for &seq in &pruned {
+        store.tags().delete(version_tag(channel, seq)).await?;
+    }
+    Ok(pruned)
 }
 
 async fn tag(node: &Node, name: &str, root: Hash) -> Result<()> {
@@ -636,7 +698,17 @@ pub struct Subscription {
 }
 
 impl Subscription {
-    pub async fn join(
+    #[inline(never)]
+    pub fn join<'a>(
+        node: &'a Node,
+        key: SecretKey,
+        ticket: &'a ChannelTicket,
+        opts: SubscribeOptions,
+    ) -> crate::BoxFuture<'a, Result<Self>> {
+        Box::pin(Self::join_impl(node, key, ticket, opts))
+    }
+
+    async fn join_impl(
         node: &Node,
         key: SecretKey,
         ticket: &ChannelTicket,
@@ -678,7 +750,12 @@ impl Subscription {
     }
 
     /// Waits until gossip has at least one neighbor.
-    pub async fn joined(&mut self) -> Result<()> {
+    #[inline(never)]
+    pub fn joined<'a>(&'a mut self) -> crate::BoxFuture<'a, Result<()>> {
+        Box::pin(self.joined_impl())
+    }
+
+    async fn joined_impl(&mut self) -> Result<()> {
         self.receiver.joined().await.map_err(net)
     }
 
@@ -691,7 +768,12 @@ impl Subscription {
     /// skipped when a newer one is already known. Announcements arrive over gossip, and are
     /// also pulled from the publishers at start, every pull interval, and from each new
     /// gossip neighbor.
-    pub async fn next(&mut self) -> Result<Announced> {
+    #[inline(never)]
+    pub fn next<'a>(&'a mut self) -> crate::BoxFuture<'a, Result<Announced>> {
+        Box::pin(self.next_impl())
+    }
+
+    async fn next_impl(&mut self) -> Result<Announced> {
         loop {
             let held = self.current().map_or(0, |a| a.seq());
             if let Some(a) = self.pending.take_if(|a| a.seq() > held) {
@@ -729,7 +811,12 @@ impl Subscription {
     }
 
     /// Records that this node now holds `a` and tells the channel it can provide it.
-    pub async fn complete(&mut self, a: &Announced) -> Result<()> {
+    #[inline(never)]
+    pub fn complete<'a>(&'a mut self, a: &'a Announced) -> crate::BoxFuture<'a, Result<()>> {
+        Box::pin(self.complete_impl(a))
+    }
+
+    async fn complete_impl(&mut self, a: &Announced) -> Result<()> {
         self.node.channels().record(a)?;
         tag(&self.node, &self.ticket.channel, a.root()).await?;
         let holder = Holder::sign(&self.key, &self.ticket.channel, a);
@@ -784,7 +871,7 @@ impl Subscription {
                 PULL_TIMEOUT,
                 pull(
                     self.node.endpoint(),
-                    peer,
+                    peer.into(),
                     &self.ticket.channel,
                     &self.publishers,
                     1,

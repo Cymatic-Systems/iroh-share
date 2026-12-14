@@ -13,10 +13,10 @@ use iroh_share_core::analyze::compare;
 use iroh_share_core::chunk::{ChunkerConfig, Strategy, chunks};
 use iroh_share_core::manifest::ManifestBuilder;
 use iroh_share_node::channel::Channels;
-use iroh_share_node::fetch::{FetchProgress, Fetched, Source, export, fetch};
-use iroh_share_node::node::{Node, load_or_create_secret_key};
+use iroh_share_node::fetch::{FetchProgress, Fetched, Source, export, fetch, partial_tag};
+use iroh_share_node::node::{Node, NodeOptions, load_or_create_secret_key};
 use iroh_share_node::publish::import;
-use iroh_share_node::store::{load_manifest, open_store};
+use iroh_share_node::store::{StoreOptions, list_versions, load_manifest, open_store_with};
 use iroh_share_node::{Error, Hash, MemStore, Store};
 
 const CDC_4K: Strategy = Strategy::Cdc(ChunkerConfig::with_avg(4096));
@@ -52,9 +52,14 @@ struct Peer {
 
 impl Peer {
     async fn new(store: impl Into<Store>) -> Self {
+        Self::with_options(store, NodeOptions::default()).await
+    }
+
+    async fn with_options(store: impl Into<Store>, opts: NodeOptions) -> Self {
         let store = store.into();
+        let endpoint = loopback_endpoint().await;
         Self {
-            node: Node::spawn(loopback_endpoint().await, &store, Channels::in_memory()),
+            node: Node::spawn_with(endpoint, &store, Channels::in_memory(), opts),
             store,
         }
     }
@@ -90,7 +95,7 @@ impl Peer {
     }
 
     async fn fetch(&self, source: &Source) -> Result<Fetched, Error> {
-        fetch(&self.store, self.node.endpoint(), source, None, |_| {}).await
+        fetch(&self.store, self.node.endpoint(), source, None, &mut |_| {}).await
     }
 
     async fn exported(&self, dir: &Path, root: Hash) -> Vec<u8> {
@@ -164,7 +169,7 @@ async fn second_version_fetches_only_new_chunks() {
         fetcher.node.endpoint(),
         &source,
         None,
-        |p| progress.push(p),
+        &mut |p| progress.push(p),
     )
     .await
     .unwrap();
@@ -286,6 +291,28 @@ async fn dead_provider_does_not_stall_fetch() {
     }
 }
 
+#[tokio::test]
+async fn allowlist_refuses_other_nodes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (allowed, other) = (Peer::mem().await, Peer::mem().await);
+    let opts = NodeOptions {
+        allow: Some([allowed.id()].into()),
+    };
+    let provider = Peer::with_options(MemStore::new(), opts).await;
+    let data = random_bytes(9, 100 * 1024);
+    let root = provider.publish(dir.path(), "f", &data).await;
+    let source = provider.source(root).await;
+
+    let err = other.fetch(&source).await.unwrap_err();
+    assert!(matches!(err, Error::Download(_)), "{err}");
+    assert!(provider.node.rejected_connections() >= 1);
+    allowed.fetch(&source).await.unwrap();
+    assert_eq!(allowed.exported(dir.path(), root).await, data);
+    for p in [provider, allowed, other] {
+        p.shutdown().await;
+    }
+}
+
 /// Relies on the failed check finishing before the last chunk, after which checks are dropped.
 #[tokio::test]
 async fn failed_provider_is_reported() {
@@ -335,16 +362,25 @@ async fn interrupted_fetch_resumes_after_restart() {
     let root = full.publish(dir.path(), "f", &data).await;
     let half = partial_copy(&full.store, root, |i| i % 2 == 0).await;
 
-    let fetcher = Peer::new(open_store(&data_dir).await.unwrap()).await;
+    // Garbage collection runs often, and must not take the partial download's chunks.
+    let gc = || StoreOptions {
+        gc_interval: Some(Duration::from_millis(50)),
+    };
+    let fetcher = Peer::new(open_store_with(&data_dir, gc()).await.unwrap()).await;
     let err = fetcher.fetch(&half.source(root).await).await.unwrap_err();
     let Error::Incomplete(missing) = err else {
         panic!("{err}");
     };
     assert!(missing > 0);
+    let partial = fetcher.store.tags().get(partial_tag(root)).await.unwrap();
+    assert!(partial.is_some(), "partial download is not tagged");
+    assert!(list_versions(&fetcher.store).await.unwrap().is_empty());
+    tokio::time::sleep(Duration::from_millis(300)).await;
     fetcher.store.shutdown().await.unwrap();
     fetcher.shutdown().await;
 
-    let fetcher = Peer::new(open_store(&data_dir).await.unwrap()).await;
+    let fetcher = Peer::new(open_store_with(&data_dir, gc()).await.unwrap()).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
     let fetched = fetcher.fetch(&full.source(root).await).await.unwrap();
     assert_eq!(fetched.fetched_chunks, missing);
     assert_eq!(
@@ -353,6 +389,8 @@ async fn interrupted_fetch_resumes_after_restart() {
     );
     assert_eq!(total_served(&fetched), missing);
     assert_eq!(fetcher.exported(dir.path(), root).await, data);
+    let partial = fetcher.store.tags().get(partial_tag(root)).await.unwrap();
+    assert!(partial.is_none(), "partial tag left behind");
     fetcher.store.shutdown().await.unwrap();
     for p in [full, half, fetcher] {
         p.shutdown().await;

@@ -27,7 +27,22 @@ impl Imported {
 }
 
 /// Chunks `path` into `store` and points the persistent tag `tag` at the new version.
-pub async fn import(store: &Store, path: &Path, strategy: Strategy, tag: &str) -> Result<Imported> {
+#[inline(never)]
+pub fn import<'a>(
+    store: &'a Store,
+    path: &'a Path,
+    strategy: Strategy,
+    tag: &'a str,
+) -> crate::BoxFuture<'a, Result<Imported>> {
+    Box::pin(import_impl(store, path, strategy, tag))
+}
+
+async fn import_impl(
+    store: &Store,
+    path: &Path,
+    strategy: Strategy,
+    tag: &str,
+) -> Result<Imported> {
     strategy.validate()?;
     let name = path
         .file_name()

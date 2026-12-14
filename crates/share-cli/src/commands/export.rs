@@ -1,14 +1,12 @@
-use std::path::Path;
-
 use anyhow::{Context, Result, ensure};
 use iroh_share_node::fetch::{export, target_path};
 use iroh_share_node::store::{load_manifest, resolve};
 
-use super::{fmt_bytes, with_store};
+use super::{Ctx, fmt_bytes, with_store};
 use crate::cli::ExportArgs;
 
-pub async fn run(data_dir: &Path, args: ExportArgs) -> Result<()> {
-    let (out, meta) = with_store(data_dir, |store| async move {
+pub async fn run(ctx: &Ctx, args: ExportArgs) -> Result<()> {
+    let (out, meta) = with_store(ctx, |store| async move {
         let root = resolve(&store, &args.version).await?;
         let (_, meta) = load_manifest(&store, root).await?;
         let out = target_path(args.out.as_deref(), &meta)?;

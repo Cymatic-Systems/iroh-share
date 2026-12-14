@@ -1,10 +1,13 @@
+use std::collections::BTreeSet;
 use std::io::{ErrorKind, Write};
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use iroh::endpoint::{Connection, presets};
+use iroh::endpoint::{Accepting, Connection, presets};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
-use iroh::{Endpoint, SecretKey};
+use iroh::{Endpoint, EndpointId, RelayMode, SecretKey};
 use iroh_blobs::ticket::BlobTicket;
 use iroh_blobs::{BlobFormat, BlobsProtocol};
 use iroh_gossip::Gossip;
@@ -48,12 +51,37 @@ fn parse_key(path: &Path, bytes: &[u8]) -> Result<SecretKey> {
     Ok(SecretKey::from_bytes(bytes))
 }
 
-/// An endpoint with n0's relays and address lookup, so peers can be dialed by node ID.
-pub async fn bind_endpoint(secret_key: SecretKey) -> Result<Endpoint> {
-    Ok(Endpoint::builder(presets::N0)
-        .secret_key(secret_key)
-        .bind()
-        .await?)
+/// Whether to use n0's public relays. Without them, peers must reach each other directly.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Relay {
+    #[default]
+    Default,
+    Disabled,
+}
+
+/// An endpoint with n0's address lookup, so peers can be dialed by node ID, and n0's relays
+/// unless `relay` disables them.
+#[inline(never)]
+pub fn bind_endpoint(
+    secret_key: SecretKey,
+    relay: Relay,
+) -> crate::BoxFuture<'static, Result<Endpoint>> {
+    Box::pin(bind_endpoint_impl(secret_key, relay))
+}
+
+async fn bind_endpoint_impl(secret_key: SecretKey, relay: Relay) -> Result<Endpoint> {
+    let mut builder = Endpoint::builder(presets::N0).secret_key(secret_key);
+    if relay == Relay::Disabled {
+        builder = builder.relay_mode(RelayMode::Disabled);
+    }
+    Ok(builder.bind().await?)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct NodeOptions {
+    /// If set, only these nodes may connect, for any protocol. Outgoing connections, such as
+    /// fetches from a provider, are not affected.
+    pub allow: Option<BTreeSet<EndpointId>>,
 }
 
 /// Serves every blob in `store` over the iroh-blobs protocol, takes part in channel gossip,
@@ -64,22 +92,46 @@ pub struct Node {
     store: Store,
     gossip: Gossip,
     channels: Channels,
+    rejected: Arc<AtomicU64>,
 }
 
 impl Node {
     pub fn spawn(endpoint: Endpoint, store: &Store, channels: Channels) -> Self {
+        Self::spawn_with(endpoint, store, channels, NodeOptions::default())
+    }
+
+    pub fn spawn_with(
+        endpoint: Endpoint,
+        store: &Store,
+        channels: Channels,
+        opts: NodeOptions,
+    ) -> Self {
         let gossip = Gossip::builder().spawn(endpoint.clone());
+        let rejected = Arc::new(AtomicU64::new(0));
+        let gate = Gate {
+            allow: opts.allow.map(Arc::new),
+            rejected: rejected.clone(),
+        };
         let router = Router::builder(endpoint)
-            .accept(iroh_blobs::ALPN, Provider(BlobsProtocol::new(store, None)))
-            .accept(iroh_gossip::ALPN, gossip.clone())
-            .accept(CHANNEL_ALPN, PullProtocol(channels.clone()))
+            .accept(
+                iroh_blobs::ALPN,
+                gate.wrap(Provider(BlobsProtocol::new(store, None))),
+            )
+            .accept(iroh_gossip::ALPN, gate.wrap(gossip.clone()))
+            .accept(CHANNEL_ALPN, gate.wrap(PullProtocol(channels.clone())))
             .spawn();
         Self {
             router,
             store: store.clone(),
             gossip,
             channels,
+            rejected,
         }
+    }
+
+    /// Incoming connections refused because the peer was not on the allowlist.
+    pub fn rejected_connections(&self) -> u64 {
+        self.rejected.load(Ordering::Relaxed)
     }
 
     pub fn gossip(&self) -> &Gossip {
@@ -99,7 +151,12 @@ impl Node {
     }
 
     /// Waits for a relay connection, without which tickets only carry direct addresses.
-    pub async fn wait_online(&self, timeout: Duration) -> bool {
+    #[inline(never)]
+    pub fn wait_online<'a>(&'a self, timeout: Duration) -> crate::BoxFuture<'a, bool> {
+        Box::pin(self.wait_online_impl(timeout))
+    }
+
+    async fn wait_online_impl(&self, timeout: Duration) -> bool {
         tokio::time::timeout(timeout, self.endpoint().online())
             .await
             .is_ok()
@@ -110,12 +167,65 @@ impl Node {
     }
 
     /// Stops accepting connections and closes the endpoint. The store stays open.
-    pub async fn shutdown(&self) -> Result<()> {
+    #[inline(never)]
+    pub fn shutdown<'a>(&'a self) -> crate::BoxFuture<'a, Result<()>> {
+        Box::pin(self.shutdown_impl())
+    }
+
+    async fn shutdown_impl(&self) -> Result<()> {
         self.router
             .shutdown()
             .await
             .map_err(std::io::Error::other)?;
         Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Gate {
+    allow: Option<Arc<BTreeSet<EndpointId>>>,
+    rejected: Arc<AtomicU64>,
+}
+
+impl Gate {
+    fn wrap<P>(&self, inner: P) -> Gated<P> {
+        Gated {
+            gate: self.clone(),
+            inner,
+        }
+    }
+}
+
+/// Closes connections from peers that are not on the allowlist before `P` sees them.
+#[derive(Debug, Clone)]
+struct Gated<P> {
+    gate: Gate,
+    inner: P,
+}
+
+impl<P: ProtocolHandler> ProtocolHandler for Gated<P> {
+    async fn on_accepting(
+        &self,
+        accepting: Accepting,
+    ) -> std::result::Result<Connection, AcceptError> {
+        self.inner.on_accepting(accepting).await
+    }
+
+    async fn accept(&self, conn: Connection) -> std::result::Result<(), AcceptError> {
+        if let Some(allow) = &self.gate.allow {
+            let peer = conn.remote_id();
+            if !allow.contains(&peer) {
+                self.gate.rejected.fetch_add(1, Ordering::Relaxed);
+                tracing::info!(%peer, "rejected connection: not on the allowlist");
+                conn.close(1u32.into(), b"not allowed");
+                return Ok(());
+            }
+        }
+        self.inner.accept(conn).await
+    }
+
+    async fn shutdown(&self) {
+        self.inner.shutdown().await;
     }
 }
 
