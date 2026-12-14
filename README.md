@@ -95,9 +95,14 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 # Release builds are incremental for quick rebuilds; build binaries you ship with the dist profile
 cargo build --profile dist -p share-cli         # -> target/dist/iroh-share
-# Peer transfer and channels between containers via n0's public relays (needs Docker + internet).
-# Logs every command and its output, ending with a summary; also saved to target/tmp/containers-*.log.
-# RUST_LOG (e.g. RUST_LOG=iroh_share=debug,iroh=info) is passed through to the containers.
+# Containers on separate Docker networks, talking via n0's public relays (needs Docker + internet):
+# ticket fetch, channels with a late joiner, the daemon with an allowlist, a paused subscriber,
+# a restarted publisher, a paused provider, and fan-out to eight subscribers. The tests take
+# turns, since together they overload the relays and Docker; the whole suite takes about
+# 20 minutes. Logs every command and its output, ending with a summary; also
+# saved to target/tmp/containers-*.log. RUST_LOG (e.g. RUST_LOG=iroh_share=debug,iroh=info) is
+# passed through to the containers.
 cargo test -p share-cli --test containers -- --ignored --nocapture
-# Just one of them: ... --test containers channel -- --ignored --nocapture
+# Just some of them, by name: fetch, channel, daemon, recovers, paused_provider, fanout
+cargo test -p share-cli --test containers fanout -- --ignored --nocapture
 ```
