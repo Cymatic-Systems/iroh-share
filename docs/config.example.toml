@@ -37,6 +37,18 @@ file = "/build/out/app.jar"
 zip = true
 poll = "1s"
 
+# `daemon` acts as a distributor: it publishes an object from S3 as a channel and
+# re-publishes it when the object changes. Peers fetch from this node over iroh.
+# Credentials and the default region come from the AWS_* environment variables.
+[[distribute]]
+channel = "svc-b/release"
+url = "s3://builds/svc-b/app.jar"   # or file:///path
+zip = true
+poll = "10s"
+executable = false
+# Store settings, e.g. for MinIO or another S3-compatible store:
+# options = { endpoint = "http://minio:9000", allow_http = "true", region = "us-east-1" }
+
 # `daemon` follows each channel, writing every new version into out_dir.
 [[subscribe]]
 ticket = "<CHANNEL_TICKET>"

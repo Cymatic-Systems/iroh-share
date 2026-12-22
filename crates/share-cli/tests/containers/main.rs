@@ -6,6 +6,7 @@
 //! - `daemon`: the daemon run from config.toml, with an allowlist, stats and retention.
 //! - `recovery`: a paused subscriber, a restarted publisher, and a paused provider.
 //! - `fanout`: eight subscribers on two shared networks; how much the publisher uploads.
+//! - `distribute`: a distributor daemon publishing from an S3-compatible store (adobe/s3mock).
 //!
 //! Needs Docker and internet access:
 //! `cargo test -p share-cli --test containers -- --ignored --nocapture`
@@ -19,6 +20,7 @@ mod harness;
 
 mod channel;
 mod daemon;
+mod distribute;
 mod fanout;
 mod fetch;
 mod recovery;

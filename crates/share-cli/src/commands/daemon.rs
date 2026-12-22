@@ -4,17 +4,20 @@ use anyhow::{Context, Result, anyhow};
 use iroh_share_node::channel::Publisher;
 use tokio::task::JoinSet;
 
+use super::distribute::{self, Distribution};
 use super::publish::{self, Job};
 use super::subscribe::{self, Follow};
 use super::{Ctx, Env, Output, Stats, serve, with_store};
 
-/// `daemon`: serves the store and runs every `[[publish]]` and `[[subscribe]]` entry of the
-/// config until SIGTERM or Ctrl-C. Exits with an error if any of them fails for good, so a
-/// service manager can restart it.
+/// `daemon`: serves the store and runs every `[[publish]]`, `[[distribute]]` and `[[subscribe]]`
+/// entry of the config until SIGTERM or Ctrl-C. Exits with an error if any of them fails for
+/// good, so a service manager can restart it.
 pub async fn run(ctx: &Ctx) -> Result<()> {
     let config = &ctx.config;
-    if config.publish.is_empty() && config.subscribe.is_empty() {
-        tracing::warn!("no [[publish]] or [[subscribe]] entries in the config; only serving");
+    if config.publish.is_empty() && config.distribute.is_empty() && config.subscribe.is_empty() {
+        tracing::warn!(
+            "no [[publish]], [[distribute]] or [[subscribe]] entries in the config; only serving"
+        );
     }
     let mut jobs = Vec::new();
     for entry in &config.publish {
@@ -25,6 +28,17 @@ pub async fn run(ctx: &Ctx) -> Result<()> {
         };
         jobs.push((job, entry.poll()));
     }
+    let mut distributions = Vec::new();
+    for entry in &config.distribute {
+        let job = Distribution {
+            channel: entry.channel.clone(),
+            source: entry.source()?,
+            strategy: config.strategy(entry.cdc, entry.zip)?,
+            executable: entry.executable,
+        };
+        distributions.push((job, entry.poll()));
+    }
+    distribute::clear_staging(&ctx.data_dir);
 
     with_store(ctx, |store| async move {
         let node = serve::start(ctx, &store).await?;
@@ -42,6 +56,16 @@ pub async fn run(ctx: &Ctx) -> Result<()> {
             let env = env.clone();
             tasks.spawn(async move {
                 match publish::watch(&env, &publisher, &job, poll, None).await {}
+            });
+        }
+        for (job, poll) in distributions {
+            let publisher = Publisher::new(&node, env.key.clone(), &job.channel).await?;
+            let ticket = publisher.ticket();
+            println!("distribute {} {ticket}", job.channel);
+            tracing::info!(channel = job.channel, url = job.source.url(), %ticket, "distributing");
+            let env = env.clone();
+            tasks.spawn(async move {
+                match distribute::watch(&env, &publisher, &job, poll).await {}
             });
         }
         for entry in &config.subscribe {
@@ -97,6 +121,7 @@ async fn log_stats(env: Env, interval: Duration) -> Result<()> {
         tracing::info!(
             versions_published = Stats::get(&s.versions_published),
             publish_failures = Stats::get(&s.publish_failures),
+            bytes_downloaded = Stats::get(&s.bytes_downloaded),
             versions_fetched = Stats::get(&s.versions_fetched),
             chunks_fetched = Stats::get(&s.chunks_fetched),
             bytes_fetched = Stats::get(&s.bytes_fetched),

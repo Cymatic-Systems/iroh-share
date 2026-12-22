@@ -14,7 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 share-core.workspace = true
-share-node.workspace = true
+share-node = { workspace = true, features = ["object-store"] }
 tokio.workspace = true
 clap.workspace = true
 anyhow.workspace = true

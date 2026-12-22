@@ -267,3 +267,117 @@ pull_interval = "1s"
         );
     }
 }
+
+/// A distributor daemon publishes an object from an object store (here a `file://` URL, so no
+/// S3 is needed) and a subscriber follows it. Only the chunks that changed travel for v2.
+#[test]
+fn daemon_distributes_an_object() {
+    let dir = tempfile::tempdir().unwrap();
+    let (dist_dir, sub_dir) = (dir.path().join("dist"), dir.path().join("sub"));
+    let out_dir = dir.path().join("out");
+    let bucket = dir.path().join("bucket");
+    std::fs::create_dir_all(&bucket).unwrap();
+    let object = bucket.join("app.bin");
+    let v1 = pseudo_random(5, 400 * 1024);
+    let mut v2 = v1.clone();
+    v2.splice(200_000..200_000, pseudo_random(6, 333));
+
+    // The object does not exist yet when the distributor starts.
+    std::fs::create_dir_all(&dist_dir).unwrap();
+    std::fs::write(
+        dist_dir.join("config.toml"),
+        format!(
+            r#"
+[node]
+relay = "disabled"
+
+[stats]
+interval = "300ms"
+
+[[distribute]]
+channel = "{CHANNEL}"
+url = "file://{}"
+poll = "100ms"
+executable = true
+"#,
+            object.display()
+        ),
+    )
+    .unwrap();
+    let distributor = Daemon::start("distributor", &dist_dir);
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    let ticket = distributor
+        .line_starting(&format!("distribute {CHANNEL} "))
+        .rsplit(' ')
+        .next()
+        .unwrap()
+        .to_string();
+
+    std::fs::write(
+        sub_dir.join("config.toml"),
+        format!(
+            r#"
+[node]
+relay = "disabled"
+
+[[subscribe]]
+ticket = "{ticket}"
+out_dir = "{}"
+pull_interval = "1s"
+"#,
+            out_dir.display(),
+        ),
+    )
+    .unwrap();
+    let subscriber = Daemon::start("subscriber", &sub_dir);
+    subscriber.line_starting("node ");
+
+    replace(&object, &v1);
+    let exported = out_dir.join("app.bin");
+    wait_for("version 1", || {
+        std::fs::read(&exported).ok().as_ref() == Some(&v1)
+    });
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&exported).unwrap().permissions().mode();
+        assert_ne!(mode & 0o100, 0, "executable bit not set: {mode:o}");
+    }
+    replace(&object, &v2);
+    wait_for("version 2", || {
+        std::fs::read(&exported).ok().as_ref() == Some(&v2)
+    });
+    thread::sleep(Duration::from_millis(700));
+
+    let sub_logs = json_logs("subscriber", &subscriber.stop());
+    let dist_logs = json_logs("distributor", &distributor.stop());
+    assert!(
+        has_message(&dist_logs, "object does not exist yet; waiting"),
+        "{dist_logs:#?}"
+    );
+    assert!(has_message(&dist_logs, "downloaded"), "{dist_logs:#?}");
+    assert!(has_message(&dist_logs, "published"), "{dist_logs:#?}");
+    let stats = dist_logs.iter().rfind(|l| l["message"] == "stats").unwrap();
+    assert_eq!(stats["versions_published"], 2, "{stats:#}");
+    assert_eq!(stats["publish_failures"], 0, "{stats:#}");
+    assert_eq!(
+        stats["bytes_downloaded"],
+        (v1.len() + v2.len()) as u64,
+        "{stats:#}"
+    );
+
+    let updates: Vec<_> = sub_logs
+        .iter()
+        .filter(|l| l["message"] == "updated")
+        .collect();
+    let last = updates.last().expect("subscriber logged updates");
+    assert_eq!(last["seq"], 2, "{last:#}");
+    let fetched = last["fetched_bytes"].as_u64().unwrap();
+    assert!(
+        fetched < v2.len() as u64 / 4,
+        "v2 should reuse most of v1's chunks, fetched {fetched} bytes"
+    );
+    assert!(
+        !dist_dir.join("staging").read_dir().unwrap().any(|_| true),
+        "staged downloads are cleaned up"
+    );
+}

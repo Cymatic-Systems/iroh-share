@@ -17,6 +17,8 @@ Type=exec
 User=iroh-share
 Group=iroh-share
 Environment=IROH_SHARE_DATA_DIR=/var/lib/iroh-share
+# AWS_* credentials and region for [[distribute]] entries; the "-" allows it to be missing.
+EnvironmentFile=-/etc/iroh-share/env
 ExecStart=/usr/local/bin/iroh-share --log-format json daemon
 # SIGTERM shuts down cleanly. A failed channel exits non-zero, so systemd restarts the daemon.
 KillSignal=SIGTERM

@@ -27,9 +27,25 @@ tempfile.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
+object_store = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
+webpki-root-certs = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
+
+[features]
+# Distribute versions from object stores (S3, local files): the `object` module.
+object-store = [
+    "dep:object_store",
+    "dep:rustls",
+    "dep:url",
+    "dep:futures-util",
+    "dep:webpki-root-certs",
+]
 
 [dev-dependencies]
 zip.workspace = true
+share-node = { path = ".", features = ["object-store"] }
 
 [lints]
 workspace = true

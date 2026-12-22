@@ -1,6 +1,7 @@
 pub mod add;
 pub mod analyze;
 pub mod daemon;
+pub mod distribute;
 pub mod export;
 pub mod fetch;
 pub mod info;
@@ -60,6 +61,8 @@ struct Stats {
     chunks_reused: AtomicU64,
     versions_published: AtomicU64,
     publish_failures: AtomicU64,
+    /// Read from object stores by `distribute`.
+    bytes_downloaded: AtomicU64,
     update_failures: AtomicU64,
     hook_failures: AtomicU64,
 }
@@ -80,6 +83,8 @@ struct Env {
     store: Store,
     node: Node,
     key: SecretKey,
+    /// Where `distribute` stages downloads before importing them.
+    staging: PathBuf,
     keep: Option<usize>,
     output: Output,
     stats: Arc<Stats>,
@@ -91,6 +96,7 @@ impl Env {
             store: store.clone(),
             node: node.clone(),
             key: load_or_create_secret_key(&ctx.data_dir).context("loading the node key")?,
+            staging: ctx.data_dir.join(distribute::STAGING_DIR),
             keep: ctx.config.retention.keep,
             output,
             stats: Arc::default(),
@@ -131,9 +137,28 @@ fn fmt_bytes(n: u64) -> String {
     format!("{value:.2} {unit}")
 }
 
+/// Formats an error and its causes like `{:#}`, but leaves out a cause whose text the error
+/// before it already includes. Some errors (object_store's among them) put their cause in their
+/// own message and also return it as `source()`, which `{:#}` would print again at each level.
+fn fmt_error(e: &anyhow::Error) -> String {
+    let mut out = String::new();
+    let mut prev = String::new();
+    for cause in e.chain() {
+        let msg = cause.to_string();
+        if out.is_empty() {
+            out.push_str(&msg);
+        } else if !prev.contains(&msg) {
+            out.push_str(": ");
+            out.push_str(&msg);
+        }
+        prev = msg;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use super::fmt_bytes;
+    use super::{fmt_bytes, fmt_error};
 
     #[test]
     fn bytes_formatting() {
@@ -142,5 +167,28 @@ mod tests {
         assert_eq!(fmt_bytes(1024), "1.00 KiB");
         assert_eq!(fmt_bytes(6_940_000), "6.62 MiB");
         assert_eq!(fmt_bytes(3 << 30), "3.00 GiB");
+    }
+
+    #[test]
+    fn error_causes_already_in_the_message_are_not_repeated() {
+        let path = "/srv/app.jar";
+        let io = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let store = iroh_share_node::object::object_store::Error::Generic {
+            store: "LocalFileSystem",
+            source: format!("Unable to open file {path}: {io}").into(),
+        };
+        let e = anyhow::Error::new(iroh_share_node::Error::from(store))
+            .context("importing file:///srv/app.jar");
+        assert_eq!(
+            fmt_error(&e),
+            format!(
+                "importing file:///srv/app.jar: object store: Generic LocalFileSystem error: \
+                 Unable to open file {path}: {io}"
+            )
+        );
+
+        // Causes that add something are kept, as with `{:#}`.
+        let e = anyhow::anyhow!("permission denied").context("reading config");
+        assert_eq!(fmt_error(&e), "reading config: permission denied");
     }
 }

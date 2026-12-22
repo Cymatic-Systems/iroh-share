@@ -63,6 +63,9 @@ pub enum Command {
     Fetch(FetchArgs),
     /// Publish a file as the next version of a channel and serve until Ctrl-C or SIGTERM.
     Publish(PublishArgs),
+    /// Publish an object in S3 (or a file:// URL) as a channel, re-publishing it whenever it
+    /// changes, and serve until Ctrl-C or SIGTERM.
+    Distribute(DistributeArgs),
     /// Follow a channel: fetch each new version into a directory, optionally running a command.
     Subscribe(SubscribeArgs),
     /// Run as a service: serve the store, and publish and follow the channels in config.toml.
@@ -167,6 +170,50 @@ pub struct PublishArgs {
 impl PublishArgs {
     pub fn strategy(&self, config: &Config) -> Result<Strategy> {
         config.strategy(self.cdc, self.zip.then_some(true))
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct DistributeArgs {
+    /// Channel name, e.g. svc-a/release.
+    pub channel: String,
+
+    /// The object: s3://bucket/key or file:///path. S3 credentials and region come from the
+    /// standard AWS_* environment variables.
+    pub url: String,
+
+    /// How often to check whether the object changed.
+    #[arg(long, value_name = "DURATION", value_parser = parse_duration, default_value = "10s")]
+    pub poll: Duration,
+
+    /// CDC average chunk size (e.g. 16k). Default: [chunking] cdc in config.toml, or 16k.
+    #[arg(long = "cdc", value_name = "AVG", value_parser = parse_size)]
+    pub cdc: Option<u32>,
+
+    /// Also cut chunks where zip entries start; see `add --zip`.
+    #[arg(long)]
+    pub zip: bool,
+
+    /// Record the file as executable, so subscribers write it with the executable bit set.
+    #[arg(long)]
+    pub executable: bool,
+
+    /// A store setting, e.g. region=eu-west-1, endpoint=http://localhost:9000 or
+    /// allow_http=true. Repeatable.
+    #[arg(long = "opt", value_name = "KEY=VALUE", value_parser = parse_key_value)]
+    pub options: Vec<(String, String)>,
+}
+
+impl DistributeArgs {
+    pub fn strategy(&self, config: &Config) -> Result<Strategy> {
+        config.strategy(self.cdc, self.zip.then_some(true))
+    }
+}
+
+fn parse_key_value(s: &str) -> Result<(String, String), String> {
+    match s.split_once('=') {
+        Some((k, v)) if !k.is_empty() => Ok((k.to_string(), v.to_string())),
+        _ => Err(format!("expected KEY=VALUE, got {s:?}")),
     }
 }
 

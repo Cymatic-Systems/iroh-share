@@ -1,7 +1,7 @@
 //! `config.toml`: settings for long-running nodes, read from the data directory by default.
 //! Command-line flags override it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -10,6 +10,7 @@ use iroh_share_core::chunk::{ChunkerConfig, DEFAULT_AVG, Strategy};
 use iroh_share_node::EndpointId;
 use iroh_share_node::channel::ChannelTicket;
 use iroh_share_node::node::{NodeOptions, Relay};
+use iroh_share_node::object::ObjectSource;
 use iroh_share_node::store::StoreOptions;
 use serde::{Deserialize, Deserializer};
 
@@ -20,6 +21,7 @@ pub const FILE_NAME: &str = "config.toml";
 const DEFAULT_GC_INTERVAL: Duration = Duration::from_secs(3600);
 const DEFAULT_STATS_INTERVAL: Duration = Duration::from_secs(60);
 const DEFAULT_POLL: Duration = Duration::from_secs(1);
+const DEFAULT_OBJECT_POLL: Duration = Duration::from_secs(10);
 const DEFAULT_PULL_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Default, Deserialize)]
@@ -31,6 +33,7 @@ pub struct Config {
     pub chunking: ChunkingSection,
     pub stats: StatsSection,
     pub publish: Vec<PublishEntry>,
+    pub distribute: Vec<DistributeEntry>,
     pub subscribe: Vec<SubscribeEntry>,
 }
 
@@ -92,6 +95,27 @@ pub struct PublishEntry {
     pub poll: Option<Duration>,
 }
 
+/// An object in S3 (or a local file, as a `file://` URL) published as a channel.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DistributeEntry {
+    pub channel: String,
+    /// `s3://bucket/key` or `file:///path`.
+    pub url: String,
+    #[serde(default, deserialize_with = "opt_size")]
+    pub cdc: Option<u32>,
+    pub zip: Option<bool>,
+    #[serde(default, deserialize_with = "opt_duration")]
+    pub poll: Option<Duration>,
+    /// Record the file as executable, so subscribers write it with the executable bit.
+    #[serde(default)]
+    pub executable: bool,
+    /// Store settings such as `region`, `endpoint` or `allow_http`. Credentials are better
+    /// left to the `AWS_*` environment variables.
+    #[serde(default)]
+    pub options: BTreeMap<String, String>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SubscribeEntry {
@@ -140,6 +164,18 @@ impl Config {
                 channels.insert(&p.channel),
                 "publish[{i}]: channel {:?} is published twice",
                 p.channel
+            );
+        }
+        for (i, d) in self.distribute.iter().enumerate() {
+            iroh_share_core::channel::validate_name(&d.channel)
+                .with_context(|| format!("distribute[{i}]"))?;
+            self.strategy(d.cdc, d.zip)
+                .with_context(|| format!("distribute[{i}]"))?;
+            d.source().with_context(|| format!("distribute[{i}]"))?;
+            ensure!(
+                channels.insert(&d.channel),
+                "distribute[{i}]: channel {:?} is published twice",
+                d.channel
             );
         }
         Ok(())
@@ -209,6 +245,17 @@ impl PublishEntry {
     }
 }
 
+impl DistributeEntry {
+    pub fn poll(&self) -> Duration {
+        self.poll.unwrap_or(DEFAULT_OBJECT_POLL)
+    }
+
+    /// Opens the object's store; does not contact it.
+    pub fn source(&self) -> Result<ObjectSource> {
+        Ok(ObjectSource::open(&self.url, &self.options)?)
+    }
+}
+
 impl SubscribeEntry {
     pub fn pull_interval(&self) -> Duration {
         self.pull_interval.unwrap_or(DEFAULT_PULL_INTERVAL)
@@ -267,7 +314,7 @@ mod tests {
             Strategy::Cdc(ChunkerConfig::default())
         );
         assert_eq!(c.stats_interval(), DEFAULT_STATS_INTERVAL);
-        assert!(c.publish.is_empty() && c.subscribe.is_empty());
+        assert!(c.publish.is_empty() && c.distribute.is_empty() && c.subscribe.is_empty());
     }
 
     #[test]
@@ -275,6 +322,7 @@ mod tests {
         let example = EXAMPLE.replace("<CHANNEL_TICKET>", &ticket());
         let c = Config::parse(&example).unwrap();
         assert_eq!(c.publish.len(), 1);
+        assert_eq!(c.distribute.len(), 1);
         assert_eq!(c.subscribe.len(), 1);
         assert!(c.allowlist().unwrap().is_some());
         assert!(c.store_options().gc_interval.is_some());
@@ -303,6 +351,13 @@ mod tests {
             cdc = 8192
             zip = false
             poll = "500ms"
+            [[distribute]]
+            channel = "b"
+            url = "s3://builds/b/app.jar"
+            zip = true
+            poll = "30s"
+            executable = true
+            options = {{ region = "eu-west-1", endpoint = "http://minio:9000", allow_http = "true" }}
             [[subscribe]]
             ticket = "{ticket}"
             out_dir = "/srv/a"
@@ -328,6 +383,14 @@ mod tests {
             Strategy::Cdc(ChunkerConfig::with_avg(8192))
         );
         assert_eq!(p.poll(), Duration::from_millis(500));
+        let d = &c.distribute[0];
+        assert_eq!(
+            c.strategy(d.cdc, d.zip).unwrap(),
+            Strategy::Zip(ChunkerConfig::with_avg(4096))
+        );
+        assert_eq!(d.poll(), Duration::from_secs(30));
+        assert!(d.executable);
+        assert_eq!(d.source().unwrap().name(), "app.jar");
         assert_eq!(c.subscribe[0].pull_interval(), Duration::from_secs(60));
         assert_eq!(c.stats_interval(), Duration::from_secs(5));
     }
@@ -354,6 +417,18 @@ mod tests {
                 "invalid channel ticket",
             ),
             ("[[subscribe]]\nout_dir = \"o\"", "missing field `ticket`"),
+            (
+                "[[distribute]]\nchannel = \"a\"\nurl = \"/build/a.jar\"",
+                "not a URL",
+            ),
+            (
+                "[[distribute]]\nchannel = \"a\"\nurl = \"s3://b/a.jar\"\noptions = { regoin = \"x\" }",
+                "unknown S3 option",
+            ),
+            (
+                "[[publish]]\nchannel = \"a\"\nfile = \"f\"\n[[distribute]]\nchannel = \"a\"\nurl = \"s3://b/a.jar\"",
+                "published twice",
+            ),
         ];
         for (text, want) in cases {
             let err = format!("{:#}", Config::parse(text).unwrap_err());

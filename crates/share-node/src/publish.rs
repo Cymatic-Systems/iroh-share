@@ -26,6 +26,16 @@ impl Imported {
     }
 }
 
+/// What the manifest records about the file, when it should not come from the file itself, as
+/// for a download staged in a temporary file.
+#[derive(Debug, Clone, Default)]
+pub struct ImportOptions {
+    /// The file name to record. Default: the path's file name.
+    pub name: Option<String>,
+    /// Whether to record the file as executable. Default: the file's permission bits.
+    pub executable: Option<bool>,
+}
+
 /// Chunks `path` into `store` and points the persistent tag `tag` at the new version.
 #[inline(never)]
 pub fn import<'a>(
@@ -34,7 +44,19 @@ pub fn import<'a>(
     strategy: Strategy,
     tag: &'a str,
 ) -> crate::BoxFuture<'a, Result<Imported>> {
-    Box::pin(import_impl(store, path, strategy, tag))
+    import_with(store, path, strategy, tag, ImportOptions::default())
+}
+
+/// [`import`], with the recorded name and executable bit given by `opts`.
+#[inline(never)]
+pub fn import_with<'a>(
+    store: &'a Store,
+    path: &'a Path,
+    strategy: Strategy,
+    tag: &'a str,
+    opts: ImportOptions,
+) -> crate::BoxFuture<'a, Result<Imported>> {
+    Box::pin(import_impl(store, path, strategy, tag, opts))
 }
 
 async fn import_impl(
@@ -42,15 +64,22 @@ async fn import_impl(
     path: &Path,
     strategy: Strategy,
     tag: &str,
+    opts: ImportOptions,
 ) -> Result<Imported> {
     strategy.validate()?;
-    let name = path
-        .file_name()
-        .ok_or_else(|| io::Error::other(format!("{} has no file name", path.display())))?
-        .to_string_lossy()
-        .into_owned();
+    let name = match opts.name {
+        Some(name) => name,
+        None => path
+            .file_name()
+            .ok_or_else(|| io::Error::other(format!("{} has no file name", path.display())))?
+            .to_string_lossy()
+            .into_owned(),
+    };
     let file = File::open(path)?;
-    let executable = is_executable(&file.metadata()?);
+    let executable = match opts.executable {
+        Some(executable) => executable,
+        None => is_executable(&file.metadata()?),
+    };
 
     let (tx, mut rx) = tokio::sync::mpsc::channel::<io::Result<Chunk>>(16);
     let reader = tokio::task::spawn_blocking(move || {
