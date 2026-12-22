@@ -3,6 +3,8 @@
 pub mod channel;
 pub mod fetch;
 pub mod node;
+#[cfg(feature = "object-store")]
+pub mod object;
 pub mod publish;
 pub mod store;
 
@@ -58,6 +60,13 @@ pub enum Error {
     Channel(String),
     #[error(transparent)]
     ChannelMessage(#[from] iroh_share_core::channel::ChannelError),
+    #[cfg(feature = "object-store")]
+    #[error("object store: {0}")]
+    ObjectStore(#[from] object_store::Error),
+    #[error("{0}")]
+    ObjectSource(String),
+    #[error("{0}: no such object")]
+    ObjectNotFound(String),
 }
 
 impl From<irpc::Error> for Error {

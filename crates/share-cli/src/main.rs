@@ -32,6 +32,7 @@ async fn main() -> Result<()> {
         Command::Serve => commands::serve::serve(&ctx()?).await,
         Command::Fetch(args) => commands::fetch::run(&ctx()?, args).await,
         Command::Publish(args) => commands::publish::run(&ctx()?, args).await,
+        Command::Distribute(args) => commands::distribute::run(&ctx()?, args).await,
         Command::Subscribe(args) => commands::subscribe::run(&ctx()?, args).await,
         Command::Daemon => commands::daemon::run(&ctx()?).await,
     }

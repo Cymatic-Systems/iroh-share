@@ -47,7 +47,11 @@ cargo run -p share-cli -- publish svc-a/release game.pak --watch
 cargo run -p share-cli -- subscribe <CHANNEL_TICKET> --out-dir out/ \
     --exec 'echo "got #$IROH_SHARE_SEQ at $IROH_SHARE_FILE"'
 
-# As a service: serve, publish and subscribe as listed in <data-dir>/config.toml
+# Distributor: publish an object from S3 (or a file:// URL) as a channel, re-publishing it when
+# it changes. Credentials and region come from the AWS_* environment variables.
+cargo run -p share-cli -- distribute svc-a/release s3://builds/svc-a/game.pak --poll 10s
+
+# As a service: serve, publish, distribute and subscribe as listed in <data-dir>/config.toml
 cargo run -p share-cli -- --log-format json daemon
 ```
 
@@ -73,6 +77,13 @@ through `sh -c` with `IROH_SHARE_CHANNEL`, `IROH_SHARE_SEQ`, `IROH_SHARE_ROOT` a
 `IROH_SHARE_FILE` set. Channel history is kept under `channels/` in the data directory, so a
 restarted publisher continues the sequence.
 
+A distributor is a publisher whose files live in an object store. Every poll it makes a conditional
+GET for the object, downloads each new revision, chunks it into its local store and announces it
+on the channel. Subscribers fetch from it over iroh as from any publisher, so the bucket is read
+once per version, however many subscribers there are. Object stores are reached through the
+[`object_store`](https://docs.rs/object_store) crate; S3 (and S3-compatible stores, via
+`--opt endpoint=...`) and local files are supported. See [docs/deploy.md](docs/deploy.md).
+
 Measurements so far are in [docs/results.md](docs/results.md). For JARs and other zip archives,
 make the build reproducible first ([docs/reproducible-archives.md](docs/reproducible-archives.md));
 `--zip` helps when per-entry timestamps still change every build.
@@ -97,12 +108,13 @@ cargo test --workspace
 cargo build --profile dist -p share-cli         # -> target/dist/iroh-share
 # Containers on separate Docker networks, talking via n0's public relays (needs Docker + internet):
 # ticket fetch, channels with a late joiner, the daemon with an allowlist, a paused subscriber,
-# a restarted publisher, a paused provider, and fan-out to eight subscribers. The tests take
+# a restarted publisher, a paused provider, fan-out to eight subscribers, and a distributor
+# reading from an S3-compatible store (adobe/s3mock). The tests take
 # turns, since together they overload the relays and Docker; the whole suite takes about
 # 20 minutes. Logs every command and its output, ending with a summary; also
 # saved to target/tmp/containers-*.log. RUST_LOG (e.g. RUST_LOG=iroh_share=debug,iroh=info) is
 # passed through to the containers.
 cargo test -p share-cli --test containers -- --ignored --nocapture
-# Just some of them, by name: fetch, channel, daemon, recovers, paused_provider, fanout
+# Just some of them, by name: fetch, channel, daemon, recovers, paused_provider, fanout, distribute
 cargo test -p share-cli --test containers fanout -- --ignored --nocapture
 ```

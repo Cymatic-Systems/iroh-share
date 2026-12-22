@@ -5,6 +5,7 @@ use std::time::{Duration, SystemTime};
 use anyhow::Result;
 use iroh_share_core::chunk::Strategy;
 use iroh_share_node::channel::Publisher;
+use iroh_share_node::publish::Imported;
 
 use super::{Ctx, Env, Output, Stats, add, fmt_bytes, serve, with_store};
 use crate::cli::PublishArgs;
@@ -86,7 +87,18 @@ pub(super) async fn watch(
 
 async fn publish_once(env: &Env, publisher: &Publisher, job: &Job) -> Result<()> {
     let imported = add::add(&env.store, &job.file, Some(&job.channel), job.strategy).await?;
-    match publisher.publish(&imported).await? {
+    announce(env, publisher, &job.channel, &imported).await
+}
+
+/// Announces `imported` as the next version of `channel`, unless it is the latest already, and
+/// applies `[retention] keep`.
+pub(super) async fn announce(
+    env: &Env,
+    publisher: &Publisher,
+    channel: &str,
+    imported: &Imported,
+) -> Result<()> {
+    match publisher.publish(imported).await? {
         Some(a) => {
             Stats::add(&env.stats.versions_published, 1);
             match env.output {
@@ -101,7 +113,7 @@ async fn publish_once(env: &Env, publisher: &Publisher, job: &Job) -> Result<()>
                     imported.reused_chunks()
                 ),
                 Output::Log => tracing::info!(
-                    channel = job.channel,
+                    channel,
                     seq = a.seq(),
                     name = a.announcement.name,
                     bytes = a.announcement.total_len,
@@ -112,7 +124,7 @@ async fn publish_once(env: &Env, publisher: &Publisher, job: &Job) -> Result<()>
                     "published"
                 ),
             }
-            env.prune(&job.channel).await;
+            env.prune(channel).await;
         }
         None => {
             let seq = publisher
@@ -121,7 +133,7 @@ async fn publish_once(env: &Env, publisher: &Publisher, job: &Job) -> Result<()>
                 .seq();
             match env.output {
                 Output::Console => println!("unchanged: already published as #{seq}"),
-                Output::Log => tracing::info!(channel = job.channel, seq, "unchanged"),
+                Output::Log => tracing::info!(channel, seq, "unchanged"),
             }
         }
     }
